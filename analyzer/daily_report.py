@@ -343,6 +343,21 @@ def _pick_trade_details(p: dict, side: str = "long") -> str:
         return "\n      <i>💡 進場資料不足（可能是新上市/停牌股）</i>"
 
     lo, hi = entry_zone
+
+    # ★ 2026-12-15 禁空令：空單不得以低於平盤的價格放空。
+    # p['收盤'] 是 screener 報的前一交易日收盤 = 平盤。
+    # 把進場區下緣抬到平盤，讓顯示出來的區間就是「真的掛得到」的範圍。
+    ban_line = ""
+    if side == "short" and realbacktest.short_ban_active():
+        flat = close
+        if hi < flat - realbacktest.tick_size(flat) * 0.5:
+            return ("\n      <i>🚫 禁空令：整個進場區都在平盤 "
+                    f"{flat:.2f} 以下，今日無法放空</i>")
+        if lo < flat:
+            lo = flat
+        ban_line = ("\n      <i>🚫 禁空令：不得低於平盤 "
+                    f"<b>{flat:.2f}</b></i>")
+
     # 進場區狀態：現價已入區 / 等拉回 / 追高
     if close < lo:
         entry_note = "可佈局"
@@ -374,7 +389,7 @@ def _pick_trade_details(p: dict, side: str = "long") -> str:
         f"      🎯 目標：<b>{target:.2f}</b> ({target_pct:+.2f}%)",
         f"      📊 R:R = {rr_tag}",
     ]
-    return "\n" + "\n".join(lines)
+    return "\n" + "\n".join(lines) + ban_line
 
 
 def _compute_tldr(long_picks: list, short_picks: list,

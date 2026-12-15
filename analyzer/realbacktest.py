@@ -67,6 +67,90 @@ TRACK_RESET_DATE = "2026-08-05"
 TRACK_RESET_CAPITAL = 1_000_000
 
 
+# ============================================================
+# 平盤以下禁空令（2026-11）
+# ============================================================
+# 金管會三波限空令：
+#   2026-11-20 ~ 11-22  有條件 — 個股前一交易日收盤跌幅 >= 3.5%，
+#                        隔日不得以低於平盤之價格融券/借券賣出
+#   2026-11-23 起        全面 — 所有上市櫃與 TDR 一律不得低於平盤放空
+#                        （同時融券保證金 130% -> 150%）
+#
+# 「不得**低於**前一營業日收盤價」→ **等於平盤是合法的**，只有嚴格低於
+# 才下不了單。判定時要留半個檔位的容差，否則 yfinance / MIS 的浮點誤差
+# 會把「58.40 vs 58.40」誤判成違規。
+#
+# 解除時把 SHORT_BAN_UNTIL 設成最後一個適用日即可，不必改邏輯。
+SHORT_BAN_SINCE = "2026-11-23"   # None = 未實施
+SHORT_BAN_UNTIL = None           # 最後適用日（含）；None = 仍在實施
+
+
+def tick_size(px: float) -> float:
+    """台股升降單位。價格按檔位跳動，差距不足半檔不可能是真實價差。"""
+    if px < 10:
+        return 0.01
+    if px < 50:
+        return 0.05
+    if px < 100:
+        return 0.1
+    if px < 500:
+        return 0.5
+    if px < 1000:
+        return 1.0
+    return 5.0
+
+
+def short_ban_active(d: str | None = None) -> bool:
+    """指定日（預設今日，台北）是否適用全面平盤以下禁空。"""
+    day = d or now_tpe().date().isoformat()
+    if not SHORT_BAN_SINCE or day < SHORT_BAN_SINCE:
+        return False
+    if SHORT_BAN_UNTIL and day > SHORT_BAN_UNTIL:
+        return False
+    return True
+
+
+def flat_price(code: str, fallback: float | None = None) -> float | None:
+    """平盤 = 前一營業日收盤價。
+
+    優先用 MIS 報價的 yesterday 欄位（交易所原始值）；
+    取不到才退回 price_cache 裡「今日之前」的最後一根收盤。
+    """
+    try:
+        q = live.quote(code)
+        if q and getattr(q, "yesterday", None):
+            y = float(q.yesterday)
+            if y > 0:
+                return y
+    except Exception:
+        pass
+    try:
+        df = price_cache._load(code)
+        if df is not None and not df.empty:
+            today = now_tpe().date()
+            before = df[df.index.date < today]
+            if not before.empty:
+                return float(before["close"].iloc[-1])
+    except Exception:
+        pass
+    return float(fallback) if fallback else None
+
+
+def short_blocked_by_ban(code: str, entry_price: float,
+                         fallback: float | None = None,
+                         d: str | None = None) -> tuple[bool, str]:
+    """這筆空單在禁空令下是否下不了單；回傳 (是否擋下, 說明)."""
+    if not short_ban_active(d):
+        return False, ""
+    flat = flat_price(code, fallback)
+    if flat is None:
+        return False, ""
+    if (flat - entry_price) > tick_size(flat) * 0.5:
+        return True, (f"{code} 進場 {entry_price:.2f} < 平盤 {flat:.2f}"
+                      f"（{(entry_price / flat - 1) * 100:+.2f}%）")
+    return False, ""
+
+
 def _conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB_PATH)
     c.execute("""
@@ -261,10 +345,39 @@ def lock_session(side: Literal["long", "short"],
     # 用交易日（business day）計算結算日，避免落到週末
     target_exit = (pd.Timestamp(date.today())
                    + pd.tseries.offsets.BDay(hold_days)).date().isoformat()
-    top_n = len(picks)
-    if top_n == 0:
+    if not picks:
         raise ValueError("picks 不可為空")
+
+    # ★ 2026-12-15：先把每檔的進場價解析出來，順便套用平盤以下禁空令。
+    # 必須在算 per_stock 之前做 —— 被擋下的檔不該佔用資金額度，
+    # 否則剩下的部位會被系統性低估。
+    resolved: list[tuple[str, dict, float]] = []
+    banned: list[str] = []
+    for p in picks:
+        code = str(p["代號"])
+        ref_price = float(p["收盤"])
+        if use_live_entry:
+            entry_price, _src = _live_entry_price(code, ref_price)
+        else:
+            entry_price = ref_price
+        if side == "short":
+            blocked, why = short_blocked_by_ban(code, entry_price, ref_price)
+            if blocked:
+                banned.append(why)
+                continue
+        resolved.append((code, p, entry_price))
+
+    if banned:
+        print(f"[禁空令] 擋下 {len(banned)} 檔：" + "；".join(banned))
+    if not resolved:
+        raise ValueError(
+            f"禁空令：{len(picks)} 檔進場價皆低於平盤，今日無可建立之空單部位")
+
+    top_n = len(resolved)
     per_stock = capital / top_n
+    if banned:
+        note = ((note or "") +
+                f" (禁空令擋下 {len(banned)} 檔)").strip()
 
     with _lock, _conn() as c:
         # 同一天同方向只允許一個 open session（防止重複鎖定）
@@ -285,13 +398,7 @@ def lock_session(side: Literal["long", "short"],
         )
         sid = cur.lastrowid
 
-        for p in picks:
-            code = str(p["代號"])
-            ref_price = float(p["收盤"])
-            if use_live_entry:
-                entry_price, _src = _live_entry_price(code, ref_price)
-            else:
-                entry_price = ref_price
+        for code, p, entry_price in resolved:
             c.execute(
                 "INSERT INTO realbt_holding "
                 "(session_id, code, name, score, entry_date, entry_price, "

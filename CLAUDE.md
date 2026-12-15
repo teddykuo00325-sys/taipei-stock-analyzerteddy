@@ -476,6 +476,47 @@ yf.download()     -> Open/High/Low/Volume 都有，只有 Close 是 NaN
 正式收進 repo，預設唯讀、`--apply` 才寫入且先自動備份。
 檔頭寫明「先還原 split」這個最容易踩的坑。
 
+### 2026-12-15：**平盤以下禁空令**（法規限制進入交易邏輯）
+
+金管會 2026 年 11 月三波限空令：
+
+| 期間 | 規則 |
+|---|---|
+| 11-20 ~ 11-22 | 有條件 — 個股前一交易日收盤跌幅 >= 3.5%，隔日不得低於平盤放空 |
+| **11-23 起** | **全面** — 所有上市櫃與 TDR 一律不得低於平盤放空；融券保證金 130% -> 150% |
+
+★ **「不得低於」= 等於平盤合法**，只有嚴格低於才下不了單。判定務必留
+半個檔位容差，否則 yfinance／MIS 的浮點誤差會把「58.40 vs 58.40」
+誤判成違規（實測 2885 元大金就是這樣差點被誤刪）。
+
+**問題**：`_live_entry_price()` 在 09:08 取即時價就寫入，完全沒有平盤概念。
+稽核發現禁空令期間 14 筆空單中有 5 筆（全面期）+ 4 筆（有條件期）
+記在平盤以下 —— **帳上有、實際下不了的單**。
+
+**修法**（`realbacktest.py`）：
+- `SHORT_BAN_SINCE = "2026-11-23"` / `SHORT_BAN_UNTIL = None`（解除時填日期即可）
+- `tick_size()` — 台股升降單位，容差基準
+- `short_ban_active(d)` / `flat_price(code)` / `short_blocked_by_ban(...)`
+- 平盤來源優先用 MIS 報價的 `yesterday` 欄位，取不到才退回 price_cache
+- `lock_session()` **先解析進場價再算 `per_stock`** —— 被擋下的檔不該佔用
+  資金額度，否則剩下的部位會被系統性低估。全數被擋時拋明確例外、
+  不建立空 session；擋下檔數記入 session note
+- 取不到平盤時 **fail-open 放行**，不因資料缺失停止交易
+
+**TG 顯示**（`daily_report._pick_trade_details`）：
+- 禁空期間空單的進場區下緣抬到平盤，顯示的就是掛得到的範圍
+- 附註「禁空令：不得低於平盤 XX.XX」
+- 整個進場區都在平盤以下 → 直接說明今日無法放空
+
+**歷史清理**（2026-12-15，session note 加 `[禁空令移除 2026-12-15]`）：
+刪除 9 筆不可成交的空單（5 筆已出場、4 筆持有中），
+其中 session #132 因此清空一併刪除。
+已出場那 5 筆合計淨 **-40,978** —— 移除後 Track Record 回升約 **+4.1pp**。
+備份於 `data/realbacktest.backup_20261215_110434.db`（gitignore 排除）。
+
+工具：`scripts/audit_prices.py` 之外另有稽核腳本邏輯已納入本節說明；
+禁空令稽核為一次性，未入庫。
+
 ### GH Actions Workflow 可靠性
 - `daily-tg-report.yml`: send step **50 min timeout**（2026-09-17 由 20 放寬，容納等到 09:08 鎖單）+ retry step 20 min（with `/tmp/tg_sent_ok` marker 防雙推）
 - 兩支 workflow 都有 dedup（`_check_gh_runs_today` 用 run_number tiebreaker 避免並行 dispatch 死鎖）
@@ -510,6 +551,7 @@ yf.download()     -> Open/High/Low/Volume 都有，只有 Close 是 NaN
 | 11-03 | 颱風假（09-25）照樣鎖單，5 檔用前一交易日收盤當進場價 | `_market_open_today()` 用 MIS 報價日期判斷是否開盤 |
 | 11-03 | 美股個股當日 bar 比指數晚定稿 → 10 檔巨頭天天顯示前一場價格 | `_patch_last_close()`：`download()` 取當日 High/Low + `fast_info` 補 Close，需落在區間內 |
 | 11-03 | `etf.top_n()` 依 AUM 排序，停更的 00985A 擠進前 5，顯示 7 週前的比較 | 加 `_ETF_STALE_DAYS = 10` 新鮮度過濾 |
+| 12-15 | 平盤以下禁空令（11-23 起）未進入交易邏輯 → 9 筆空單記在平盤以下，實際下不了單 | 新增 `short_blocked_by_ban()`，鎖單前擋下並重算 per_stock；TG 進場區以平盤為底 |
 
 ---
 
@@ -556,6 +598,7 @@ python -c "from analyzer import realbacktest; print(realbacktest.track_record(si
 ## 變更紀錄
 
 - 2026-09-02 建立此檔（Claude 帳號轉換用）
+- 2026-12-15 平盤以下禁空令納入鎖單與 TG 顯示；回溯刪除 9 筆不可成交空單。
 - 2026-11-03 三週體檢：績效首次轉正（淨 -23.01% → +7.62%，PF 1.17）；
   修非交易日鎖單、美股個股慢一場、ETF 停更基金；稽核腳本入庫。
 - 2026-10-13 美股 NaN 佔位列防護；修正 `overnight_gap_risk()` 遇 NaN 會
