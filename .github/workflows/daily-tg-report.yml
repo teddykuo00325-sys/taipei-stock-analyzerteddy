@@ -100,7 +100,8 @@ jobs:
               data/disposal_history.db \
               data/etf.db \
               data/shareholders.db \
-              data/industry.db; do
+              data/industry.db \
+              data/signal_panel.db; do
             if [ -f "$db" ]; then
               git add "$db"
             fi

@@ -84,6 +84,8 @@ def _score_one(code: str, name: str, df: pd.DataFrame,
             "目標價": round(d.target_price, 2) if d.target_price else None,
             "短線停損": round(d.short_stop, 2) if d.short_stop else None,
             "風報比": d.risk_reward,
+            # ★ 2026-12-19：存操作停損給 signal_panel / 小資部位計算用
+            "操作停損": getattr(d, "rr_stop", None),
             "_df_tail": dff.tail(90).copy(),
             "_diag": d,
             # 選股列表只標最近 5 根轉折就夠（lookback=30 省時）
@@ -185,6 +187,9 @@ def _score_one_at_date(code: str, name: str, df_full: pd.DataFrame,
                            d.granville.last_signal) else "—"),
             "目標價": round(d.target_price, 2) if d.target_price else None,
             "短線停損": round(d.short_stop, 2) if d.short_stop else None,
+            # ★ 2026-12-19：GA 回補需要 R:R 與操作停損（套 MIN_RR 過濾）
+            "風報比": d.risk_reward,
+            "操作停損": getattr(d, "rr_stop", None),
             # 關鍵：tiebreak 用 as_of_date 當下 regime（不是今天）
             "Tiebreak": _compute_tiebreak_at(dff, d, as_of_date),
         }

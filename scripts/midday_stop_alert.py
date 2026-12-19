@@ -216,6 +216,26 @@ def _check_gh_runs_today() -> bool:
         return False
 
 
+def _push_small_exits(exits: list) -> None:
+    """小資帳戶出場通知 → 私人 chat（與主系統停損通知同一路徑）."""
+    from analyzer import telegram_notify
+    import html as _html
+    lines = ["<b>【小資零股】今日出場</b>"]
+    for code, name, why, xp, ret in exits:
+        lines.append(f"・{code} {_html.escape(str(name))} 賣出 @ {xp:,.2f}"
+                     f"（{ret:+.2f}%）\n   {_html.escape(why)}")
+    text = "\n".join(lines)
+    chat = os.environ.get("TELEGRAM_CHAT_ID_PRIVATE", "").strip()
+    try:
+        if chat:
+            ok, msg = telegram_notify.send_long_to(text, chat, parse_mode="HTML")
+        else:
+            ok, msg = telegram_notify.send_long(text, parse_mode="HTML")
+        print(("✅" if ok else "❌") + f" 小資出場通知 {msg}")
+    except Exception as e:
+        print(f"[small] 通知失敗：{e}", file=sys.stderr)
+
+
 def main() -> int:
     if not os.environ.get("TELEGRAM_BOT_TOKEN"):
         print("❌ TELEGRAM_BOT_TOKEN 未設定", file=sys.stderr)
@@ -252,6 +272,16 @@ def main() -> int:
             return 1
     except Exception as e:
         print(f"[preflight] 健檢本身例外，不阻擋：{e}")
+
+    # ★ 2026-12-19：小資零股帳戶也在 13:30 檢查出場（跟主系統同規則）
+    try:
+        from analyzer import small_account
+        small_exits = small_account.check_exits(force_update=True)
+    except Exception as e:
+        print(f"[small] check_exits 失敗：{e}", file=sys.stderr)
+        small_exits = []
+    if small_exits:
+        _push_small_exits(small_exits)
 
     # 先查是否有 open session
     open_sessions = realbacktest.list_sessions(status="open")

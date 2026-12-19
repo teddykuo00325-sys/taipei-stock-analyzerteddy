@@ -318,6 +318,12 @@ _LAST_PICKS: dict = {
 # 2.0 雖然選擇性最貼近舊制，但分支落差又回到 29pp。
 MIN_RR = 1.8
 
+# ★ 2026-12-19：選股門檻與每日檔數收成常數 —— 月度遺傳演算法
+# （ga_optimizer.current_params）從這裡讀現行值。改值請同步更新 CLAUDE.md。
+MIN_SCORE_LONG = 85
+MIN_SCORE_SHORT = -85
+DAILY_TOP_N = 5
+
 
 def _pick_trade_details(p: dict, side: str = "long") -> str:
     """為單一 pick 組合「進場區 / 停損 / 目標 / R:R」四行摘要.
@@ -444,8 +450,8 @@ def _section_picks(top_n: int = 4) -> str:
             min_avg_volume_lots=1000,
             top_n=max(top_n * 3, 15),
             pre_filter_lots_today=200,
-            min_score_long=85,
-            min_score_short=-85,
+            min_score_long=MIN_SCORE_LONG,
+            min_score_short=MIN_SCORE_SHORT,
         )
     except Exception as e:
         return f"⚠️ 選股失敗：{html.escape(str(e)[:100])}"
@@ -465,6 +471,15 @@ def _section_picks(top_n: int = 4) -> str:
     # 8 筆 1 日內停損 0 勝、-7.52% 主因是美股大跌台股跳空 gap-down 打穿 MA10
     us_risk = us_market.overnight_gap_risk()
     _LAST_PICKS["us_risk"] = us_risk
+
+    # ★ 2026-12-19：存當日完整評分表給月度遺傳演算法（失敗不影響報告）
+    try:
+        from . import signal_panel
+        _asof, _n = signal_panel.record(
+            res.get("full"), us_risk=us_risk.get("level"), source="live")
+        print(f"[signal_panel] 存 {_asof} {_n} 檔", flush=True)
+    except Exception as _e:
+        print(f"[signal_panel] 失敗：{_e}", flush=True)
     if us_risk["level"] == "high":
         # 高風險 → skip long entries 完全
         rep_l.proceed = False
@@ -505,6 +520,8 @@ def _section_picks(top_n: int = 4) -> str:
     _LAST_PICKS["short_capital_scale"] = rep_s.capital_scale or 1.0
     _LAST_PICKS["long_proceed"] = rep_l.proceed
     _LAST_PICKS["short_proceed"] = rep_s.proceed
+    _LAST_PICKS["long_skip_reason"] = rep_l.skip_reason
+    _LAST_PICKS["regime_zh"] = getattr(rep_l.regime, "label_zh", "")
 
     def _fmt_pick(i: int, p: dict, side: str = "long") -> str:
         code = str(p['代號'])
@@ -524,11 +541,11 @@ def _section_picks(top_n: int = 4) -> str:
         n_l = len(long_filtered)
         if n_l == 0:
             lines.append(
-                "\n🚫 <b>做多：</b>候選 R:R 全 &lt; 1.5，"
+                f"\n🚫 <b>做多：</b>候選 R:R 全 &lt; {MIN_RR}，"
                 "今日無合格做多標的")
         else:
             n_raw = len(rep_l.picks_filtered)
-            note = (f"（{n_raw} 檔候選過濾至 {n_l} 檔 R:R ≥ 1.5）"
+            note = (f"（{n_raw} 檔候選過濾至 {n_l} 檔 R:R ≥ {MIN_RR}）"
                     if n_raw > n_l else "（已套 5 層過濾）")
             lines.append(f"\n🚀 <b>系統推薦做多 Top {n_l}</b>{note}")
             for i, p in enumerate(long_filtered, 1):
@@ -540,11 +557,11 @@ def _section_picks(top_n: int = 4) -> str:
         n_s = len(short_filtered)
         if n_s == 0:
             lines.append(
-                "\n🚫 <b>做空：</b>候選 R:R 全 &lt; 1.5，"
+                f"\n🚫 <b>做空：</b>候選 R:R 全 &lt; {MIN_RR}，"
                 "今日無合格做空標的")
         else:
             n_raw = len(rep_s.picks_filtered)
-            note = (f"（{n_raw} 檔候選過濾至 {n_s} 檔 R:R ≥ 1.5）"
+            note = (f"（{n_raw} 檔候選過濾至 {n_s} 檔 R:R ≥ {MIN_RR}）"
                     if n_raw > n_s else "（已套 5 層過濾）")
             lines.append(f"\n🐻 <b>系統推薦做空 Top {n_s}</b>{note}")
             for i, p in enumerate(short_filtered, 1):
@@ -552,6 +569,40 @@ def _section_picks(top_n: int = 4) -> str:
     else:
         lines.append(f"\n🚫 <b>做空：</b>{rep_s.skip_reason}")
     return "\n".join(lines)
+
+
+# ★ 2026-12-19：小資零股波段（20 萬）— 依 _section_picks 的做多結果
+_LAST_SMALL_PLAN: dict = {}
+
+
+def _section_small_account() -> str:
+    """小資＆零股波段操作建議（公開）. 先結算出場，再算今日買進計畫."""
+    from . import small_account
+    try:
+        exits = small_account.check_exits(force_update=False)
+        for e in exits:
+            print(f"[small] 出場 {e[0]} {e[2]}", flush=True)
+    except Exception as e:
+        print(f"[small] check_exits 失敗：{e}", flush=True)
+    # 主系統的 skip_reason 是給工程看的技術字串，這裡換成白話
+    sr = _LAST_PICKS.get("long_skip_reason") or ""
+    regime_zh = _LAST_PICKS.get("regime_zh", "")
+    if "regime" in sr:
+        sr = f"大盤處於{regime_zh}，系統禁止做多，維持現金"
+    elif "跳空" in sr:
+        sr = "美股前一晚大跌，台股開盤跳空風險高，今天不進場"
+    try:
+        plan = small_account.plan(
+            _LAST_PICKS.get("long") or [],
+            bool(_LAST_PICKS.get("long_proceed")),
+            float(_LAST_PICKS.get("long_capital_scale") or 0),
+            skip_reason=sr,
+        )
+    except Exception as e:
+        return f"\n⚠️ 小資區塊失敗：{html.escape(str(e)[:80])}"
+    _LAST_SMALL_PLAN.clear()
+    _LAST_SMALL_PLAN.update(plan)
+    return small_account.section_public(plan)
 
 
 def _section_disposal() -> str:
@@ -877,7 +928,7 @@ def build_daily_report(top_n: int = 4,
         # ★ 公開版（送 channel）：不含 track_record / capital_allocation
         # 這兩段只送給「TELEGRAM_CHAT_ID_PRIVATE」個人 chat（見 send_daily_report）
         sections = ["regime", "dca", "us_market", "commodities",
-                    "picks", "backtest", "etf"]
+                    "picks", "small", "backtest", "etf"]
     now = _now_tpe()
     weekday_zh = "一二三四五六日"[now.weekday()]
     ts_full = now.strftime("%Y-%m-%d %H:%M")
@@ -916,6 +967,11 @@ def build_daily_report(top_n: int = 4,
             parts.append(sect)
     if "picks" in sections:
         _bc("picks"); parts.append(_section_picks(top_n=top_n))
+    if "small" in sections and "picks" in sections:
+        _bc("small")
+        sect = _section_small_account()
+        if sect:
+            parts.append(sect)
     if "backtest" in sections:
         _bc("backtest")
         sect = _section_realbacktest()
@@ -1052,6 +1108,15 @@ def _auto_lock_today_picks(top_n: int) -> list[str]:
                 msgs.append(f"{side} #{sid} ({len(picks)} 檔)")
         except Exception as e:
             msgs.append(f"{side} 失敗: {str(e)[:60]}")
+
+    # ★ 2026-12-19：小資帳戶同一時點用即時價建倉
+    if _LAST_SMALL_PLAN.get("items"):
+        try:
+            from . import small_account
+            msgs += small_account.lock_today(
+                _LAST_SMALL_PLAN, _LAST_PICKS.get("long_hold_days", 10))
+        except Exception as e:
+            msgs.append(f"small 失敗: {str(e)[:60]}")
     return msgs
 
 
@@ -1075,6 +1140,11 @@ def build_private_addendum() -> str:
     disp = _section_disposal()
     if disp:
         parts.append(disp)
+    try:
+        from . import small_account
+        parts.append(small_account.section_private())
+    except Exception as e:
+        parts.append(f"\n⚠️ 小資績效失敗：{html.escape(str(e)[:80])}")
     parts.append(
         "\n━━━━━━━━━━━━━━━━━━━\n"
         "<i>🔒 僅本人可見 ｜ 不送公開 channel</i>"

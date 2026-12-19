@@ -19,6 +19,7 @@ data/*.db-shm
 !data/etf.db
 !data/shareholders.db
 !data/industry.db
+!data/signal_panel.db
 
 # 版權書籍（不上傳）
 朱家泓電子書/

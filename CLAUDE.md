@@ -32,7 +32,9 @@ Streamlit + Telegram 台股每日推播系統。GitHub Actions 每天 08:30 台�
         └─ 顯示選股 / 回測 / 診斷 / Track Record
 
 雲端 GH Actions ─┬─ 08:30 daily-tg-report.yml   → scripts/send_daily_report.py → TG
-                └─ 13:30 midday-stop-alert.yml → scripts/midday_stop_alert.py  → TG (私人)
+                ├─ 13:30 midday-stop-alert.yml → scripts/midday_stop_alert.py  → TG (私人)
+                └─ 每月 1 日 14:30 monthly-ga-review.yml → scripts/monthly_ga_review.py → TG (私人)
+                   （月頻用 GH 內建 schedule，延遲無所謂）
 
 觸發源：cron-job.org 打 GH API workflow_dispatch（非 GH 內建 schedule，因後者延遲 4-6 小時）
 ```
@@ -44,7 +46,8 @@ Streamlit + Telegram 台股每日推播系統。GitHub Actions 每天 08:30 台�
 | DB | 用途 | 更新方式 |
 |----|-----|--------|
 | `ohlcv.db` (92 MB) | 全台股 K 線快取 | `price_cache.bulk_prepare()`, yfinance |
-| `realbacktest.db` | 實盤回測 sessions + holdings（Track Record 主表）| daily 08:30 auto_lock + midday 13:30 stop |
+| `realbacktest.db` | 實盤回測 sessions + holdings（Track Record 主表）；`small_position` 表 = 小資 20 萬帳戶 | daily 08:30 auto_lock + midday 13:30 stop |
+| `signal_panel.db` | 每日完整評分快照（GA 資料源）+ `ga_runs` 月度提案紀錄 | daily 08:30 寫入、monthly GA 寫 ga_runs；保留 400 天 |
 | `etf.db` | 5 檔主動式 ETF holdings（00981A, 00991A, 00982A, 00992A, 00980A）| MoneyDJ 每日抓 |
 | `industry.db` | TWSE 產業分類 | 週更 |
 | `disposal_history.db` | 處置股歷史（TWSE punish API）| daily snapshot |
@@ -52,7 +55,7 @@ Streamlit + Telegram 台股每日推播系統。GitHub Actions 每天 08:30 台�
 | `margin_history.db` | 融資融券 | 舊資料 |
 | `broker_history.db` | 券商分點（未使用主流程）| 舊資料 |
 
-**持久化**：realbacktest / disposal_history / etf / shareholders / industry 這 5 個 workflow 會 commit 回 repo（`.gitignore` 白名單），其他不進 git。
+**持久化**：realbacktest / disposal_history / etf / shareholders / industry / signal_panel 這 6 個 workflow 會 commit 回 repo（`.gitignore` 白名單），其他不進 git。
 
 ---
 
@@ -70,6 +73,9 @@ Streamlit + Telegram 台股每日推播系統。GitHub Actions 每天 08:30 台�
 - `backtest_filter.py` — 5 層過濾 + regime 偵測（bull / weak_bull / sideways / weak_bear / bear）
 - `daily_report.py` — 組 TG 報告（所有 section 拼裝）
 - `realbacktest.py` — Track Record + auto_lock + auto_close + MA10 停損
+- `signal_panel.py` — 每日評分快照（GA 用）
+- `ga_optimizer.py` — 月度遺傳演算法策略檢查（只提案）
+- `small_account.py` — 小資零股波段 20 萬帳戶
 
 **資料抓取**（`analyzer/`）：
 - `price_cache.py` — K 線 yfinance + DB 快取
@@ -517,6 +523,67 @@ yf.download()     -> Open/High/Low/Volume 都有，只有 Close 是 NaN
 工具：`scripts/audit_prices.py` 之外另有稽核腳本邏輯已納入本節說明；
 禁空令稽核為一次性，未入庫。
 
+### 2026-12-19：**月度遺傳演算法策略檢查 + 小資零股波段（20 萬）**
+
+**甲. 遺傳演算法（`ga_optimizer.py`）— 只提案，不自動改參數**
+
+照字面做跑不動：單日歷史選股實測 83 秒（876 檔），回放 3 個月 ≈ 80 分鐘，
+GA 600 組參數 ≈ 800 小時。所以拆兩層：
+
+| 層 | 內容 | 來源 | GA 調 |
+|---|---|---|---|
+| 貴的層 | 每檔評分、R:R、Tiebreak | `signal_panel.db`（每天 08:30 實盤存下）| 否 |
+| 便宜的層 | 做多/做空門檻、每日檔數、MIN_RR、停利收緊點、持有上限倍數 | GA 基因 | 是 |
+
+拆開後整輪 GA（30 個體 × 25 代，約 460 組）只要幾十秒。
+
+- **資料來源採「每日實盤快照」**（`_section_picks` 在 us_risk 算完後呼叫
+  `signal_panel.record()`）：零成本、沒有前視偏差。第一次部署用
+  `scripts/backfill_signal_panel.py` 回補 2026-09-01~12-18（75 日 × 300 檔，
+  本機 30 分鐘，`source='backfill'`）。⚠️ 回補模式 Tiebreak 的 H/I 與法人/
+  融資券都是 0，跟實盤評分有差；實盤快照會逐日覆蓋（backfill 不覆蓋 live）。
+- 模擬器重現實盤流程：regime 允許方向 + 資金比例、美股跳空 high/medium、
+  門檻 → 原始分數排序 → `max(top_n*3,15)` 候選 → Lv2/3/5 → R:R → top_n、
+  同方向持有中不重複進場、禁空令、隔日開盤進場、收盤 MA10/MA5 出場、
+  持有上限、`estimate_costs()` 含成本。
+  **出場引擎驗證**：拿 09-22 後 105 筆實盤已出場持股重跑，75% 同日、
+  21% 差 1 日（實盤 13:30 用盤中價，模擬用收盤）、4 筆差更多。
+- 現行參數集中在 `daily_report.MIN_SCORE_LONG / MIN_SCORE_SHORT /
+  DAILY_TOP_N / MIN_RR` 與 `backtest_filter.TRAIL_TIGHTEN_PCT`，
+  `current_params()` 從這裡讀。**改這些值時，GRID 必須包含新值**，否則月度檢查會報錯。
+- **防過擬合**（3 個月約 100 筆、獲利高度集中）：
+  1. 適應度 = **拿掉最大單筆**的淨報酬% − 0.5 × 最大回撤%（交易成本第一次進入決策）
+  2. Walk-forward：前 2/3 期間訓練、後 1/3 驗證，驗證期要勝過現行參數
+  3. 每個參數每月最多動一格（`step_toward`）
+  4. 訓練期現行參數 < 40 筆不提案
+- **首次實跑（2026-12-19，全回補資料）**：GA 建議 6 個參數各動一格
+  （門檻 85→90、-85→-80、檔數 5→4、R:R 1.8→2.0、收緊 10→15、持有 ×1.5），
+  訓練期淨報酬 +64.8% → +120.4%，**驗證期反而 -11.0% → -19.0%** →
+  判定「維持」。過擬合防護按設計擋下了一次典型的訓練期幻覺。
+  驗證期只有 11 筆（bear + 禁空令），樣本很小。
+- 模擬 vs 實盤：訓練期模擬 81 筆 +64.8% / 實盤 110 筆 +108.7%；驗證期模擬
+  11 筆 -11.0% / 實盤 6 筆 -14.5%。方向一致、幅度有差（回補評分缺籌碼維度）。
+
+**乙. 小資零股波段（`small_account.py`）— 20 萬獨立虛擬帳戶**
+
+| 規則 | 值 |
+|---|---|
+| 方向 | 只做多（零股不能信用交易）；跟隨主系統做多推薦 |
+| 部位 | 每筆最多虧淨值 1.5%，以 `rr_stop` 距離換算股數（取不到用 7%）|
+| 上限 | 最多 3 檔、單檔 7 萬；低於 5,000 元不下 |
+| 主系統不做多 | 不買，維持現金（過去 62 交易日只有 35 天允許做多）|
+| 出場 | 同主系統：收盤破 MA10（獲利 >=10% 改 MA5）或持有上限 |
+| 成本 | 手續費 0.1425%、低消 20（保守）、證交稅 0.3% |
+
+- 時序：08:30 `_section_small_account()` 先結算出場再算計畫 → 公開報告
+  「今日可買」；09:08 `_auto_lock_today_picks()` 用即時價建倉；
+  13:30 midday 也檢查出場，出場通知推**私人**
+- 公開頻道：操作建議（可買、持有中、近日出場）；私人 addendum：帳戶淨值/勝率
+- 存在 `realbacktest.db` 的 `small_position` 表（沿用既有 commit 流程）
+- 測試：暫存 DB 16 項全過（股數、上限、資金比例、預設停損、去重、現金、出場成本）
+
+**順手修**：`_section_picks` 的文案寫死「R:R ≥ 1.5」（9-22 已調成 1.8），改讀 `MIN_RR`。
+
 ### GH Actions Workflow 可靠性
 - `daily-tg-report.yml`: send step **50 min timeout**（2026-09-17 由 20 放寬，容納等到 09:08 鎖單）+ retry step 20 min（with `/tmp/tg_sent_ok` marker 防雙推）
 - 兩支 workflow 都有 dedup（`_check_gh_runs_today` 用 run_number tiebreaker 避免並行 dispatch 死鎖）
@@ -592,12 +659,16 @@ python -c "from analyzer import realbacktest; print(realbacktest.track_record(si
 - 若 08-05 後推播數過少（>50% 天數「無標的」）→ 考慮 min_score 從 85 降到 80
 - 若仍有「1 日內停損」發生 → 考慮 US risk threshold 從 -2% 降到 -1.5%
 - 週一進場勝率 10%（N=10 尚小）→ 等累積驗證是否加 filter
+- 月度 GA：前 3 個月仍含回補資料（評分缺籌碼維度），約 2027-03 起才是全實盤快照
+- GA 只調主系統參數；小資帳戶的風險比例 / 檔數上限之後可納入
 
 ---
 
 ## 變更紀錄
 
 - 2026-09-02 建立此檔（Claude 帳號轉換用）
+- 2026-12-19 新增月度遺傳演算法策略檢查（只提案）與小資零股波段 20 萬帳戶；
+  回補 75 日評分快照；首次 GA 判定維持現行參數（建議值訓練期勝、驗證期敗）。
 - 2026-12-15 平盤以下禁空令納入鎖單與 TG 顯示；回溯刪除 9 筆不可成交空單。
 - 2026-11-03 三週體檢：績效首次轉正（淨 -23.01% → +7.62%，PF 1.17）；
   修非交易日鎖單、美股個股慢一場、ETF 停更基金；稽核腳本入庫。

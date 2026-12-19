@@ -258,7 +258,8 @@ def main() -> int:
         except Exception as _e:
             print(f"[etf-scraper] FAILED: {_e}", flush=True)
 
-        text = daily_report.build_daily_report(top_n=5)
+        text = daily_report.build_daily_report(
+            top_n=daily_report.DAILY_TOP_N)
         # Preview log — 印出 HTML 移除後的純文字
         print("=" * 60)
         print("PREVIEW (組合好的報告，會送到 TG):")
@@ -277,7 +278,8 @@ def main() -> int:
     # 4) 寄報告 — 傳入 prebuilt_text 避免重複 build（雲端省 ~25 分鐘）
     try:
         ok, msg = daily_report.send_daily_report(
-            top_n=5, auto_fetch_etf=True, prebuilt_text=text)
+            top_n=daily_report.DAILY_TOP_N, auto_fetch_etf=True,
+            prebuilt_text=text)
         if ok:
             print(f"✅ {msg}")
             # ★ 寫成功 marker — workflow retry step 讀此檔判斷是否要 retry
