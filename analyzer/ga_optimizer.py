@@ -531,6 +531,8 @@ def _fmt_v(g: str, v) -> str:
 def format_tg(run: dict) -> str:
     m = run["metrics"]
     cur, best, prop = run["current"], run["ga_best"], run["proposal"]
+    # 結論不是「調整」時，候選參數只是 GA 的試算，不該被讀成建議
+    lbl = "建議" if run["verdict"] == "adjust" else "候選"
     lines = [
         f"<b>【月度策略檢查】{run['run_at'][:10]}（遺傳演算法）</b>",
         "━━━━━━━━━━━━━━━━━━━",
@@ -541,7 +543,7 @@ def format_tg(run: dict) -> str:
         "",
         f"<b>結論：{_VERDICT_ZH[run['verdict']]}</b>",
         "",
-        "<b>參數</b>（現行 → 建議；括號為 GA 最佳）",
+        f"<b>參數</b>（現行 → {lbl}；括號為 GA 最佳）",
     ]
     for g in GENES:
         mark = " *" if prop[g] != cur[g] else ""
@@ -549,7 +551,7 @@ def format_tg(run: dict) -> str:
                      f"<b>{_fmt_v(g, prop[g])}</b>（{_fmt_v(g, best[g])}）{mark}")
 
     def blk(title, a, b):
-        out = [f"\n<b>{title}</b>（現行 ／ 建議）"]
+        out = [f"\n<b>{title}</b>（現行 ／ {lbl}）"]
         out.append(f"・筆數：{a['n']} ／ {b['n']}")
         out.append(f"・含成本淨報酬：{a['net_pct']:+.2f}% ／ {b['net_pct']:+.2f}%")
         out.append(f"・拿掉最大單筆：{a['net_ex_top_pct']:+.2f}% ／ "
