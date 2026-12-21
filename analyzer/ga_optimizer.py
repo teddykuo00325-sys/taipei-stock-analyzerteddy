@@ -281,18 +281,30 @@ def _exit(data: SimData, code: str, i0: int, side: str, entry: float,
 
 
 def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]:
+    """模擬交易；回傳 asof 落在 [asof_from, asof_to] 的交易.
+
+    ★ 2026-12-21 套用資金上限（與 daily_report._capital_plan() 同規則）：
+      基準 = BASE_CAPITAL + 已實現淨損益；可用 = 基準 - 在場部位；
+      兩方向想要的金額（基準 x scale）超過可用時等比下修，單邊 < 1 萬不開倉。
+      舊版每個 session 各配 100 萬 x scale、不設上限，同時在場可達數倍資金。
+    帳本一律從第一個 asof 開始跑，驗證期會承接訓練期的在場部位，
+    不會以「空手、滿額資金」起跑而偏樂觀。
+    """
     held = {"long": {}, "short": {}}     # code -> 出場日
-    trades = []
+    book: list[dict] = []                # 全部交易（含窗口前）
     hold_mult = p["hold_mult"]
     for a in data.asofs:
-        if a < asof_from or a > asof_to:
-            continue
+        if a > asof_to:
+            break
         e = data.next_day.get(a)
         if e is None:
             continue
         allow_l, allow_s, scale0, hd0 = data.regime[a]
         risk = data.us_risk.get(a)
         hd = max(3, int(round(hd0 * hold_mult)))
+
+        # --- 1. 兩個方向的候選與想要的金額 ---
+        plan = {}
         for side in ("long", "short"):
             if not (allow_l if side == "long" else allow_s):
                 continue
@@ -306,6 +318,25 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
                 continue
             rows = data.long_rows[a] if side == "long" else data.short_rows[a]
             picks = _select(rows, side, p)
+            if picks:
+                plan[side] = (scale, picks)
+        if not plan:
+            continue
+
+        # --- 2. 資金上限：可用 = 基準 - 在場部位（09:08 時仍未出場者）---
+        realized = sum(t["pnl_net"] for t in book if t["exit_date"] < e)
+        base = BASE_CAPITAL + realized
+        open_amt = sum(t["size"] for t in book if t["exit_date"] >= e)
+        available = max(0.0, base - open_amt)
+        want = {s_: base * sc for s_, (sc, _) in plan.items()}
+        total = sum(want.values())
+        shrink = min(1.0, available / total) if total else 0.0
+
+        # --- 3. 去重、禁空令、建倉 ---
+        for side, (scale, picks) in plan.items():
+            side_cap = want[side] * shrink
+            if side_cap < 10_000:
+                continue
             resolved = []
             for r in picks:
                 code, flat = r[0], r[1]
@@ -325,7 +356,7 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
                 resolved.append((code, i0, entry, r))
             if not resolved:
                 continue
-            per = BASE_CAPITAL * scale / len(resolved)
+            per = side_cap / len(resolved)
             for code, i0, entry, r in resolved:
                 j, xp, why = _exit(data, code, i0, side, entry,
                                    p["trail_pct"], hd)
@@ -334,14 +365,14 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
                 cost = realbacktest.estimate_costs(
                     side, entry, xp, per, j - i0 + 1)["total"]
                 pnl = per * ret
-                trades.append({
+                book.append({
                     "asof": a, "entry_date": e, "exit_date": xd,
                     "side": side, "code": code, "entry": entry, "exit": xp,
                     "why": why, "size": per, "pnl": pnl, "cost": cost,
                     "pnl_net": pnl - cost, "days": j - i0 + 1,
                 })
                 held[side][code] = xd
-    return trades
+    return [t for t in book if t["asof"] >= asof_from]
 
 
 def metrics(trades: list[dict]) -> dict:
