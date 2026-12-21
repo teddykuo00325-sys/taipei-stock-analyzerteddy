@@ -438,6 +438,14 @@ def screen(
         margin.snapshot()
     except Exception as e:
         _sc_bc(f"margin.snapshot ERR: {str(e)[:60]}")
+    # 融資 5/20 日趨勢需要 20 個交易日歷史；GH 每次執行 DB 都是空的 → 先補齊
+    # （趨勢未計入評分時不抓，省下約 40 秒與 22 次證交所請求）
+    try:
+        from . import margin_history, margin_score
+        if margin_score.TREND_ENABLED:
+            margin_history.fill_from_twse(log=_sc_bc)
+    except Exception as e:
+        _sc_bc(f"margin_history.fill ERR: {str(e)[:60]}")
     _sc_bc("snapshots done")
 
     codes = snap["Code"].tolist()

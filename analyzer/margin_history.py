@@ -2,9 +2,14 @@
 
 設計：
   - TWSE OpenAPI MI_MARGN 只給「當日」資料
-  - 每天 margin.snapshot() 完成後自動 append 一筆到本 DB
-  - 雲端透過 storage.py 備份到 GitHub（持久化）
   - 累積 ≥ 20 日後，趨勢分數才會啟用
+
+★ 2026-12-21 改由 fill_from_twse() 補齊：
+  GH Actions 從未保存本 DB（不在 .gitignore 白名單、storage 備份也沒接上），
+  每次執行都是空的 → 5/20 日趨勢維度在實盤恆為 0。原本的 append_today 又以
+  「執行日」記錄 openapi 資料（08:30 拿到的是前一交易日）→ 日期錯位。
+  現在 screener.screen() 每次評分前呼叫 fill_from_twse()，用證交所歷史版
+  （帶真實日期）補齊最近 FILL_DAYS 個交易日；已有的日期不重抓，GH 上約 1 分鐘。
 
 對外 API：
   append_today(df)         — 把 margin.snapshot() 結果存入今日資料
@@ -17,6 +22,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from threading import Lock
@@ -95,17 +101,19 @@ def append_today(df: pd.DataFrame, today: str | None = None) -> int:
     return len(rows)
 
 
-def load(code: str, days: int = 30) -> pd.DataFrame:
-    """取單股近 N 日資料（DataFrame，依日期升冪）."""
+def load(code: str, days: int = 30, asof: str | None = None) -> pd.DataFrame:
+    """取單股近 N 日資料（DataFrame，依日期升冪）；asof 給定時只取該日（含）以前."""
     code = str(code).strip()
-    cutoff = (date.today() - timedelta(days=days * 2)).isoformat()
+    end = date.fromisoformat(asof) if asof else date.today()
+    cutoff = (end - timedelta(days=days * 2)).isoformat()
     q = ("SELECT date, margin_today, margin_prev, margin_buy, margin_sell, "
          "margin_quota, short_today, short_prev, short_buy, short_sell, "
          "short_quota, day_trade_offset "
-         "FROM margin_daily WHERE code=? AND date>=? "
+         "FROM margin_daily WHERE code=? AND date>=? AND date<=? "
          "ORDER BY date")
     with _lock, _conn() as c:
-        df = pd.read_sql_query(q, c, params=[code, cutoff])
+        df = pd.read_sql_query(q, c, params=[code, cutoff,
+                                             asof or "9999-12-31"])
     if df.empty:
         return df
     df["date"] = pd.to_datetime(df["date"])
@@ -135,6 +143,69 @@ def load_bulk(codes: list[str], days: int = 30) -> dict[str, pd.DataFrame]:
         sub = sub.set_index("date").drop(columns=["code"])
         out[str(code)] = sub.tail(days)
     return out
+
+
+FILL_DAYS = 22          # 趨勢要 20 日；多留 2 日容錯
+_MIN_ROWS_PER_DAY = 500 # 少於這個數視為不完整、重抓
+_filled: set[str] = set()
+
+
+def _days_with_data() -> set[str]:
+    with _lock, _conn() as c:
+        return {r[0] for r in c.execute(
+            "SELECT date FROM margin_daily GROUP BY date HAVING COUNT(*) >= ?",
+            (_MIN_ROWS_PER_DAY,))}
+
+
+def fill_from_twse(n_days: int = FILL_DAYS, today: date | None = None,
+                   start: str | None = None, pause: float = 1.5,
+                   log=print) -> dict:
+    """用證交所歷史版 MI_MARGN 補齊最近 n_days 個交易日（不含 today）.
+
+    start 給定時改補 start 起到昨天的全部交易日（本機回補用；交易日取
+    price_cache 的 2330 K 線，排除量 0 的休市佔位列）。同一程序內只補一次。
+    回傳 {"need", "fetched", "failed", "have"}；失敗不拋例外（趨勢維度退回 0）.
+    """
+    from . import margin
+    today = today or date.today()
+    key = f"{today}|{n_days}|{start}"
+    if key in _filled:
+        return {"need": 0, "fetched": 0, "failed": [], "have": 0, "cached": True}
+    try:
+        if start:
+            from . import price_cache
+            cal = price_cache._load("2330", start=start)
+            days = [d.date().isoformat() for d, v in zip(cal.index, cal["volume"])
+                    if v > 0 and d.date() < today]
+        else:
+            from . import integrity
+            days = [d.isoformat() for d in integrity.trading_days(today)][-n_days:]
+    except Exception as e:
+        log(f"[margin_history] 交易日曆失敗：{e}")
+        return {"need": 0, "fetched": 0, "failed": ["calendar"], "have": 0}
+    have = _days_with_data()
+    todo = [d for d in days if d not in have]
+    fetched, failed = 0, []
+    for i, d in enumerate(todo):
+        try:
+            df = margin.fetch_for(d)
+            if df.empty:
+                failed.append(d)
+            else:
+                append_today(df, today=d)
+                fetched += 1
+        except Exception as e:
+            failed.append(d)
+            log(f"[margin_history] {d} 失敗：{str(e)[:80]}")
+        if i < len(todo) - 1:
+            time.sleep(pause)
+    if not failed:
+        _filled.add(key)
+    res = {"need": len(todo), "fetched": fetched, "failed": failed,
+           "have": len(days) - len(todo) + fetched}
+    log(f"[margin_history] 融資歷史 {res['have']}/{len(days)} 日"
+        f"（本次補 {fetched}，失敗 {len(failed)}）")
+    return res
 
 
 def cross_section_today() -> pd.DataFrame:

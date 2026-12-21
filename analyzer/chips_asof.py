@@ -11,8 +11,9 @@ Tiebreak H 都是 0），與實盤快照差距大（12-18 同日比對：分數 
 對應實盤 08:30（day D，資料日 asof = D 的前一交易日）：
   三大法人  institutional.snapshot() → T86 of asof（實盤：D 未公告，回退到 asof）
   融資融券  margin.snapshot()        → MI_MARGN of asof（openapi 給的就是最新已公告日）
-  融資歷史  margin_history.load()    → 只有當天一筆（GH Actions 不保存 margin_history.db，
-                                      每次執行都是空的 → 5/20 日趨勢維度恆為 0）
+  融資歷史  margin_history.load()    → DB 中 asof（含）以前的資料（12-21 起實盤每次
+                                      評分前補齊 22 個交易日；回補前先跑
+                                      margin_history.fill_from_twse(start=...)）
   ETF 動向  etf_signal               → 各 ETF 在 asof 之前（含）最新兩個持股日的差異
   籌碼集中  chip_concentration       → 週資料只取 asof（含）以前；「破 4 個月低點」
                                       與均量改用 asof 以前的 K 線、以執行日為今天
@@ -38,20 +39,6 @@ _GZ = Path(__file__).resolve().parent.parent / "data" / "ohlcv.db.gz"
 _GH_DB = _GZ.with_name("ohlcv_gh.db")       # 解壓副本（data/*.db 不進 git）
 _gh: dict = {}
 _cache: dict[tuple[str, str], pd.DataFrame] = {}
-
-
-def _twse_json(url: str, params: dict, tries: int = 3) -> dict:
-    from . import http
-    last = None
-    for k in range(tries):
-        try:
-            r = http.get(url, params=params, timeout=20)
-            r.raise_for_status()
-            return r.json()
-        except Exception as e:   # 證交所限流：退避重試
-            last = e
-            time.sleep(3 * (k + 1))
-    raise RuntimeError(f"{url} {params.get('date')} 失敗：{last}")
 
 
 def _gh_snapshot() -> dict[str, pd.DataFrame]:
@@ -94,32 +81,12 @@ def institutional_df(asof: str) -> pd.DataFrame:
     return _cache[key]
 
 
-_MARGIN_COLS = ["Code", "Name", "MarginBuy", "MarginSell", "MarginRepay",
-                "MarginPrev", "MarginToday", "MarginQuota", "ShortBuy",
-                "ShortSell", "ShortRepay", "ShortPrev", "ShortToday",
-                "ShortQuota", "DayTradeOffset", "Note"]
-
-
 def margin_df(asof: str) -> pd.DataFrame:
     """證交所 MI_MARGN 歷史版，轉成與 margin.snapshot() 相同的欄位."""
     key = ("margin", asof)
     if key not in _cache:
         from . import margin
-        j = _twse_json("https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN",
-                       {"date": asof.replace("-", ""), "selectType": "ALL",
-                        "response": "json"})
-        tables = [t for t in j.get("tables", []) if len(t.get("fields", [])) == 16]
-        if not tables:
-            _cache[key] = pd.DataFrame()
-        else:
-            df = pd.DataFrame(tables[0]["data"], columns=_MARGIN_COLS)
-            for c in _MARGIN_COLS[2:-1]:
-                df[c] = df[c].map(margin._to_int)
-            df["Code"] = df["Code"].astype(str).str.strip()
-            df = df[df["Code"].str.match(r"^\d{4}$")].reset_index(drop=True)
-            df["MarginChange"] = df["MarginToday"] - df["MarginPrev"]
-            df["ShortChange"] = df["ShortToday"] - df["ShortPrev"]
-            _cache[key] = df
+        _cache[key] = margin.fetch_for(asof)
         time.sleep(1.5)
     return _cache[key]
 
@@ -187,15 +154,8 @@ def as_of(asof: str):
              [["code", "margin_today", "margin_quota", "short_today", "short_quota"]]
              if not marg.empty else pd.DataFrame())
 
-    def _hist(code, days=30):
-        if marg.empty:
-            return pd.DataFrame()
-        row = marg[marg["Code"] == str(code).strip()]
-        if row.empty:
-            return pd.DataFrame()
-        r = row.iloc[0]
-        return pd.DataFrame([{"date": asof, "margin_today": int(r["MarginToday"]),
-                              "short_today": int(r["ShortToday"])}])
+    def _hist(code, days=30, _orig=margin_history.load):
+        return _orig(code, days, asof=asof)
 
     saved = (institutional.snapshot, margin.snapshot,
              margin_history.load, margin_history.cross_section_today,

@@ -23,6 +23,12 @@ import pandas as pd
 from . import margin, margin_history, price_cache
 
 
+# ★ 2026-12-21：維度 5 在 GH 實盤一直是 0（融資歷史從未保存）。歷史補齊後
+#   以 walk-forward 驗證「啟用趨勢」：92 → 93 筆、訓練 +12.76% → +12.54%、
+#   驗證不變 → 四項只贏一項，不採用。仍計算並顯示在說明裡，但不計入總分。
+#   要重新驗證時改 True，並用 backfill_signal_panel.py --chips --db 產生對照評分。
+TREND_ENABLED = False
+
 # === 權重 ===
 WEIGHTS = {
     "quadrant": 0.30,
@@ -282,7 +288,9 @@ def score(code: str,
              + d2 * WEIGHTS["short_ratio"]
              + d3 * WEIGHTS["short_pressure"]
              + d4 * WEIGHTS["margin_usage"]
-             + d5 * WEIGHTS["trend"])
+             + (d5 * WEIGHTS["trend"] if TREND_ENABLED else 0))
+    if not TREND_ENABLED and d5:
+        n5 = f"{n5}（未計入評分）"
 
     short_to_margin = (short_today_v / margin_today_v
                        if margin_today_v > 0 else None)

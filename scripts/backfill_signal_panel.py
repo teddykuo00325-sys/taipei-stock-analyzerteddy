@@ -23,6 +23,8 @@ warnings.filterwarnings("ignore")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import pandas as pd  # noqa: E402
+
 from analyzer import price_cache, screener, signal_panel  # noqa: E402
 
 
@@ -35,9 +37,17 @@ def main() -> int:
     ap.add_argument("--chips", action="store_true",
                     help="（2026-12-21）用 chips_asof 回補當日法人／融資券／ETF 動向，"
                          "並覆寫既有的 backfill 列（live 不動）")
+    ap.add_argument("--db", default=None,
+                    help="寫入另一個 signal_panel DB（驗證用，不動正式檔）")
     ap.add_argument("--warm", action="store_true",
                     help="回補前先用 yfinance 把近期活躍股 K 線補到最新")
     a = ap.parse_args()
+    if a.db:
+        signal_panel.DB_PATH = Path(a.db)
+    if a.chips:   # 融資 5/20 日趨勢要 asof 以前 20 個交易日的歷史
+        from analyzer import margin_history
+        start = (pd.Timestamp(a.start) - pd.Timedelta(days=45)).date().isoformat()
+        margin_history.fill_from_twse(start=start)
 
     if a.warm:
         with price_cache._lock, price_cache._conn() as c:

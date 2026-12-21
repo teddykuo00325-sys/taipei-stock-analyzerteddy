@@ -8,6 +8,12 @@ import pandas as pd
 from . import http
 
 URL = "https://openapi.twse.com.tw/v1/exchangeReport/MI_MARGN"
+# 歷史版（指定日期）；openapi 只給最新已公告日、且不帶日期
+HIST_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN"
+_HIST_COLS = ["Code", "Name", "MarginBuy", "MarginSell", "MarginRepay",
+              "MarginPrev", "MarginToday", "MarginQuota", "ShortBuy",
+              "ShortSell", "ShortRepay", "ShortPrev", "ShortToday",
+              "ShortQuota", "DayTradeOffset", "Note"]
 
 # 中文鍵 → 英文鍵
 _KEY_MAP = {
@@ -43,11 +49,44 @@ def _fetch_raw() -> pd.DataFrame:
     return df
 
 
+def fetch_for(ymd: str, tries: int = 3) -> pd.DataFrame:
+    """指定日期（YYYYMMDD 或 YYYY-MM-DD）的融資融券，欄位同 snapshot().
+
+    非交易日回空 DataFrame；網路錯誤退避重試，仍失敗則拋出例外.
+    """
+    import time as _t
+    ymd = ymd.replace("-", "")
+    last = None
+    for k in range(tries):
+        try:
+            r = http.get(HIST_URL, params={"date": ymd, "selectType": "ALL",
+                                           "response": "json"}, timeout=20)
+            r.raise_for_status()
+            j = r.json()
+            break
+        except Exception as e:          # 證交所限流：退避重試
+            last = e
+            _t.sleep(3 * (k + 1))
+    else:
+        raise RuntimeError(f"MI_MARGN {ymd} 失敗：{last}")
+    tables = [t for t in j.get("tables", []) if len(t.get("fields", [])) == 16]
+    if not tables or not tables[0].get("data"):
+        return pd.DataFrame()
+    df = pd.DataFrame(tables[0]["data"], columns=_HIST_COLS)
+    for c in _HIST_COLS[2:-1]:
+        df[c] = df[c].map(_to_int)
+    df["Code"] = df["Code"].astype(str).str.strip()
+    df = df[df["Code"].str.match(r"^\d{4}$")].reset_index(drop=True)
+    df["MarginChange"] = df["MarginToday"] - df["MarginPrev"]
+    df["ShortChange"] = df["ShortToday"] - df["ShortPrev"]
+    return df
+
+
 _cache: dict = {"time": 0, "df": None}
 
 
 def snapshot(max_age_sec: int = 3600,
-             auto_append_history: bool = True) -> pd.DataFrame:
+             auto_append_history: bool = False) -> pd.DataFrame:
     now = time()
     if _cache["df"] is not None and now - _cache["time"] < max_age_sec:
         return _cache["df"]
@@ -62,7 +101,9 @@ def snapshot(max_age_sec: int = 3600,
     _cache["df"] = df
     _cache["time"] = now
 
-    # 自動把今日資料 append 到歷史 DB（給 5/20 日趨勢分析用）
+    # ★ 2026-12-21 預設關閉：openapi 不帶日期，append_today 以「執行日」記錄，
+    #   08:30 拿到的其實是前一交易日資料 → 日期錯位。歷史改由
+    #   margin_history.fill_from_twse() 以證交所歷史版（帶真實日期）補齊。
     if auto_append_history:
         try:
             from . import margin_history

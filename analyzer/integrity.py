@@ -158,6 +158,22 @@ def check_freshness(today: date | None = None) -> list[Check]:
             + (f"，過期：{'；'.join(bad)}" if bad else "")))
     except Exception as e:
         out.append(Check("主動式 ETF 持股", False, f"檢查失敗：{e}"))
+
+    # 融資歷史（5/20 日趨勢維度要 20 個交易日；GH 每次執行由 screener 補齊）
+    try:
+        from . import margin_history, margin_score
+        if not margin_score.TREND_ENABLED:
+            return out                   # 趨勢未計入評分 → 不檢查
+        have = margin_history._days_with_data()
+        need = [d.isoformat() for d in days[-20:]]
+        miss = [d for d in need if d not in have]
+        out.append(Check(
+            "融資歷史（5/20 日趨勢）", not miss,
+            f"近 20 個交易日有 {20 - len(miss)} 日"
+            + (f"，缺 {'、'.join(m[5:] for m in miss[:5])}"
+               + ("…" if len(miss) > 5 else "") if miss else "")))
+    except Exception as e:
+        out.append(Check("融資歷史（5/20 日趨勢）", False, f"檢查失敗：{e}"))
     return out
 
 
