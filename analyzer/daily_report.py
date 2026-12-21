@@ -323,6 +323,11 @@ MIN_RR = 1.8
 MIN_SCORE_LONG = 85
 MIN_SCORE_SHORT = -85
 DAILY_TOP_N = 5
+# ★ 2026-12-21：每筆部位 = 基準資金 x POSITION_FRAC x regime 資金比例。
+# 舊制「當日可用資金平分給當日候選」會讓先出現的單把錢佔滿、後面的單跟不到；
+# walk-forward（09-17~12-18）訓練 +4.07% → +11.41%、驗證 -3.41% → -1.21%，
+# 拿掉最大單筆與回撤也都較佳。5% 訓練期輸現行，未採用。
+POSITION_FRAC = 0.10
 
 
 def _pick_trade_details(p: dict, side: str = "long") -> str:
@@ -666,16 +671,13 @@ def _section_disposal() -> str:
 
 
 def _capital_plan() -> dict:
-    """今日各方向可動用資金 —— 資金配置建議與 09:08 鎖單共用同一份計算.
+    """今日各方向可下的檔數與每筆金額 —— 資金配置建議與 09:08 鎖單共用.
 
-    ★ 2026-12-21 修正兩件事：
-    1. 基準資金：舊版 = 100 萬 x (1 + total_return_net_pct)，但那個報酬率
-       以 100 萬為分母、實際同時在場平均 342 萬、最高 703 萬 → 基準被灌成
-       196.7 萬。改用「以最高動用資金計」的報酬換算（≈ 113.7 萬），
-       等於「把每筆部位等比縮小到從不超過自有資金」的帳戶規模。
-    2. 可用資金：舊版每天都以整筆基準配置，沒扣掉還在場的舊單。
-       現在 可用 = 基準 - 在場部位；兩個方向想要的金額超過可用時等比下修，
-       可用為 0 就不開新倉（紙上鎖單也一樣，建議 = 鎖單）。
+    基準資金：100 萬 x (1 + 以最高動用資金計的報酬)（≈ 113.7 萬，12-21）。
+    可用資金 = 基準 - 在場部位。
+    每筆 = 基準 x POSITION_FRAC x regime 資金比例（美股 medium 再 x0.5）；
+    依做多、做空順序、分數排序逐檔扣可用資金，不夠一整筆就停 ——
+    與 ga_optimizer.simulate 同規則。已持有同方向的代號不重複計入。
     """
     base = float(realbacktest.TRACK_RESET_CAPITAL)
     cap_note = f"起始 {base/10000:.0f} 萬（08-05 重置）"
@@ -690,18 +692,35 @@ def _capital_plan() -> dict:
         pass
     open_amt, open_n = performance.open_exposure()
     available = max(0.0, base - open_amt)
-    want = {}
+    left = available
+    per, n_fit, n_eligible, side_capital = {}, {}, {}, {}
     for side in ("long", "short"):
         proceed = _LAST_PICKS.get(f"{side}_proceed")
         scale = _LAST_PICKS.get(f"{side}_capital_scale", 1.0) or 0.0
-        n_picks = len(_LAST_PICKS.get(side) or [])
-        want[side] = base * scale if (proceed and n_picks and scale > 0) else 0.0
-    total = sum(want.values())
-    shrink = min(1.0, available / total) if total else 0.0
+        picks = _LAST_PICKS.get(side) or []
+        per[side] = base * POSITION_FRAC * scale
+        if not (proceed and picks and scale > 0):
+            n_fit[side] = n_eligible[side] = 0
+            side_capital[side] = 0.0
+            continue
+        try:
+            held = realbacktest.held_codes(side)
+        except Exception:
+            held = set()
+        elig = [p for p in picks if str(p.get("代號", "")).strip() not in held]
+        n_eligible[side] = len(elig)
+        k = 0
+        for _ in elig:
+            if left + 1e-6 < per[side]:
+                break
+            left -= per[side]
+            k += 1
+        n_fit[side] = k
+        side_capital[side] = per[side] * k
     return {"base": base, "cap_note": cap_note, "open_amt": open_amt,
-            "open_n": open_n, "available": available, "want": want,
-            "shrink": shrink,
-            "side_capital": {k: v * shrink for k, v in want.items()}}
+            "open_n": open_n, "available": available, "per": per,
+            "n_fit": n_fit, "n_eligible": n_eligible,
+            "side_capital": side_capital}
 
 
 def _section_capital_allocation() -> str:
@@ -720,15 +739,16 @@ def _section_capital_allocation() -> str:
     except Exception:
         return ""
     cp = _capital_plan()
-    base_capital, available = cp["base"], cp["available"]
-    want, shrink, total_want = cp["want"], cp["shrink"], sum(cp["want"].values())
+    available = cp["available"]
     lines = [f"\n💵 <b>資金配置建議</b>（依當前 regime 動態）"]
     lines.append(f"   大盤：{r.label_zh}　基準資金：{cp['cap_note']}")
     lines.append(f"   在場部位：<b>{cp['open_n']} 檔 {cp['open_amt']/10000:.1f} 萬</b>"
                  f"　可用：<b>{available/10000:.1f} 萬</b>")
-    if total_want and available <= 0:
-        lines.append("   <b>⚠️ 資金已滿：在場部位已達基準資金，今日不建議新開倉</b>"
-                     "（系統紙上帳仍照常記錄，但實盤跟單請等舊單出場）")
+    lines.append(f"   每筆 = 基準 x {POSITION_FRAC*100:.0f}% x 方向資金比例；"
+                 f"錢不夠一整筆就不下，不平分")
+    if sum(cp["n_eligible"].values()) and not sum(cp["n_fit"].values()):
+        lines.append("   <b>⚠️ 可用資金不足一筆，今日不建議新開倉</b>"
+                     "（等舊單出場釋出資金）")
 
     for side, zh, emoji in (("long", "做多", "🚀"), ("short", "做空", "🐻")):
         proceed = _LAST_PICKS.get(f"{side}_proceed")
@@ -738,17 +758,15 @@ def _section_capital_allocation() -> str:
         if not proceed or n_picks == 0 or scale <= 0:
             lines.append(f"   {emoji} {zh}：<b>0%</b>（跳過此方向）")
             continue
-        if available <= 0:
-            lines.append(f"   {emoji} {zh}：<b>0 萬</b>（資金已滿）")
+        per_stock, k, m = cp["per"][side], cp["n_fit"][side], cp["n_eligible"][side]
+        if m == 0:
+            lines.append(f"   {emoji} {zh}：0 檔（推薦標的都已持有中）")
             continue
-        side_capital = want[side] * shrink
-        per_stock = side_capital / n_picks
-        if shrink < 1:
-            lines.append(f"   <i>{zh}原建議 {want[side]/10000:.0f} 萬，"
-                         f"扣除在場部位後下修</i>")
+        tail = ("（可用資金不足一筆）" if k == 0 else
+                f"（資金只夠 {k}/{m} 檔，依分數取前 {k} 檔）" if k < m else "")
         lines.append(
-            f"   {emoji} {zh}：<b>{side_capital/10000:.1f} 萬</b> ｜ "
-            f"{n_picks} 檔 → 每檔 <b>{per_stock/10000:.1f} 萬</b> ｜ "
+            f"   {emoji} {zh}：每檔 <b>{per_stock/10000:.1f} 萬</b> x "
+            f"<b>{k} 檔</b> = {per_stock*k/10000:.1f} 萬{tail} ｜ "
             f"持有上限 {hd} 日（出場以 MA 移動停利為主）"
         )
     # 依 regime 給資金配置提示
@@ -1218,15 +1236,14 @@ def _auto_lock_today_picks(top_n: int) -> list[str]:
             continue
         hold_days = _LAST_PICKS.get(f"{side}_hold_days", 5)
         side_cap = cp["side_capital"].get(side, 0.0)
-        if side_cap < 10_000:
-            msgs.append(f"{side}: skip（資金已滿：在場 "
-                        f"{cp['open_amt']/10000:.0f} 萬 / 基準 "
-                        f"{cp['base']/10000:.0f} 萬）")
+        if cp["n_fit"].get(side, 0) == 0:
+            msgs.append(f"{side}: skip（可用 {cp['available']/10000:.1f} 萬 "
+                        f"不足一筆 {cp['per'][side]/10000:.1f} 萬）")
             continue
         try:
             sid = realbacktest.lock_session_auto(
                 side, picks,
-                capital=side_cap,
+                capital=side_cap, per_stock=cp["per"][side],
                 hold_days=hold_days,
                 note=f"08:30 daily (n={len(picks)}, maxhold={hold_days}d)",
             )

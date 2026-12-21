@@ -334,8 +334,12 @@ def lock_session(side: Literal["long", "short"],
                  capital: float = 1_000_000,
                  hold_days: int = 5,
                  note: str | None = None,
-                 use_live_entry: bool = True) -> int:
+                 use_live_entry: bool = True,
+                 per_stock: float | None = None) -> int:
     """鎖定一個回測 session.
+
+    per_stock: 給定時每檔固定這個金額，最多建 int(capital // per_stock) 檔
+      （2026-12-21 起的固定比例部位）；None 時沿用 capital 平分。
 
     picks: [{'代號': '2330', '名稱': '台積電', '收盤': 2185, '分數': 96}, ...]
     use_live_entry: True 時用今日 MIS 即時價當進場價（避免拿到上一交易日收盤）。
@@ -373,8 +377,11 @@ def lock_session(side: Literal["long", "short"],
         raise ValueError(
             f"禁空令：{len(picks)} 檔進場價皆低於平盤，今日無可建立之空單部位")
 
+    if per_stock:
+        resolved = resolved[:max(1, int(capital // per_stock + 1e-9))]
+    else:
+        per_stock = capital / len(resolved)
     top_n = len(resolved)
-    per_stock = capital / top_n
     if banned:
         note = ((note or "") +
                 f" (禁空令擋下 {len(banned)} 檔)").strip()
@@ -557,7 +564,8 @@ def lock_session_auto(side: Literal["long", "short"],
                        picks: list[dict],
                        capital: float = 1_000_000,
                        hold_days: int = 5,
-                       note: str | None = None) -> int | None:
+                       note: str | None = None,
+                       per_stock: float | None = None) -> int | None:
     """TG 自動 lock — 同日同方向已存在 auto session 則靜默 skip（回傳 None）.
 
     ★ 防重複部位：先過濾掉「已在其他 open session 有部位」的 code —
@@ -604,7 +612,19 @@ def lock_session_auto(side: Literal["long", "short"],
 
     return lock_session(side, picks_filtered, capital=capital,
                          hold_days=hold_days, note=full_note,
-                         use_live_entry=True)
+                         use_live_entry=True, per_stock=per_stock)
+
+
+def held_codes(side: str) -> set[str]:
+    """open TG_auto session 中同方向仍持有的代號（鎖單去重用）."""
+    with _lock, _conn() as c:
+        rows = c.execute("""
+            SELECT DISTINCT h.code FROM realbt_holding h
+            JOIN realbt_session s ON s.id = h.session_id
+            WHERE s.status = 'open' AND s.side = ? AND s.note LIKE ?
+              AND (h.exit_price IS NULL)
+        """, (side, f"{AUTO_NOTE_PREFIX}%")).fetchall()
+    return {r[0] for r in rows}
 
 
 def auto_close_expired() -> list[tuple[int, int, float]]:

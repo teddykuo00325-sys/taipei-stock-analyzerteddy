@@ -293,6 +293,18 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
     held = {"long": {}, "short": {}}     # code -> 出場日
     book: list[dict] = []                # 全部交易（含窗口前）
     hold_mult = p["hold_mult"]
+    # ★ 部位大小規則（2026-12-21）：
+    #   pos_frac=None → 舊制「當日可用資金 x scale，平分給當日候選」（12-21 前）
+    #   pos_frac=f    → 每筆固定 基準 x f x scale，現金不夠一整筆就略過
+    base0 = p.get("base", BASE_CAPITAL)
+    if "pos_frac" in p:
+        pos_frac = p["pos_frac"]
+    else:                                # 預設：與實盤 daily_report 一致
+        from . import daily_report
+        pos_frac = daily_report.POSITION_FRAC
+    sides = ("long",) if p.get("long_only") else ("long", "short")
+    max_pos = p.get("max_pos")
+    min_fee = p.get("min_fee", 0)
     for a in data.asofs:
         if a > asof_to:
             break
@@ -305,7 +317,7 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
 
         # --- 1. 兩個方向的候選與想要的金額 ---
         plan = {}
-        for side in ("long", "short"):
+        for side in sides:
             if not (allow_l if side == "long" else allow_s):
                 continue
             scale = scale0
@@ -325,9 +337,11 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
 
         # --- 2. 資金上限：可用 = 基準 - 在場部位（09:08 時仍未出場者）---
         realized = sum(t["pnl_net"] for t in book if t["exit_date"] < e)
-        base = BASE_CAPITAL + realized
-        open_amt = sum(t["size"] for t in book if t["exit_date"] >= e)
+        base = base0 + realized
+        live_pos = [t for t in book if t["exit_date"] >= e]
+        open_amt = sum(t["size"] for t in live_pos)
         available = max(0.0, base - open_amt)
+        n_open = len(live_pos)
         want = {s_: base * sc for s_, (sc, _) in plan.items()}
         total = sum(want.values())
         shrink = min(1.0, available / total) if total else 0.0
@@ -335,7 +349,7 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
         # --- 3. 去重、禁空令、建倉 ---
         for side, (scale, picks) in plan.items():
             side_cap = want[side] * shrink
-            if side_cap < 10_000:
+            if pos_frac is None and side_cap < 10_000:
                 continue
             resolved = []
             for r in picks:
@@ -356,14 +370,32 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
                 resolved.append((code, i0, entry, r))
             if not resolved:
                 continue
-            per = side_cap / len(resolved)
-            for code, i0, entry, r in resolved:
+            if pos_frac is None:
+                sizes = [side_cap / len(resolved)] * len(resolved)
+            else:
+                sizes = []
+                for _ in resolved:
+                    tgt = base * pos_frac * scale
+                    # 與實盤鎖單一致：現金不夠一整筆就不下、到檔數上限也不下
+                    if (max_pos and n_open >= max_pos) or available < tgt:
+                        amt = 0.0
+                    else:
+                        amt = tgt
+                    sizes.append(amt)
+                    if amt:
+                        available -= amt
+                        n_open += 1
+            for (code, i0, entry, r), per in zip(resolved, sizes):
+                if per <= 0:
+                    continue
                 j, xp, why = _exit(data, code, i0, side, entry,
                                    p["trail_pct"], hd)
                 xd = data.px[code].dates[j]
                 ret = (xp / entry - 1) if side == "long" else (entry / xp - 1)
                 cost = realbacktest.estimate_costs(
                     side, entry, xp, per, j - i0 + 1)["total"]
+                if min_fee:                     # 手續費低消（小資零股）
+                    cost += 2 * max(0.0, min_fee - per * realbacktest.COMMISSION_RATE)
                 pnl = per * ret
                 book.append({
                     "asof": a, "entry_date": e, "exit_date": xd,
@@ -375,7 +407,7 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
     return [t for t in book if t["asof"] >= asof_from]
 
 
-def metrics(trades: list[dict]) -> dict:
+def metrics(trades: list[dict], base: float = BASE_CAPITAL) -> dict:
     n = len(trades)
     if n == 0:
         return {"n": 0, "net": 0.0, "net_pct": 0.0, "net_ex_top": 0.0,
@@ -386,16 +418,16 @@ def metrics(trades: list[dict]) -> dict:
     top = float(df["pnl_net"].max())
     net_ex = net - top if top > 0 else net
     daily = df.groupby("exit_date")["pnl_net"].sum().sort_index().cumsum()
-    eq = BASE_CAPITAL + daily
-    peak = np.maximum.accumulate(np.concatenate([[BASE_CAPITAL], eq.to_numpy()]))
-    eqa = np.concatenate([[BASE_CAPITAL], eq.to_numpy()])
+    eq = base + daily
+    peak = np.maximum.accumulate(np.concatenate([[base], eq.to_numpy()]))
+    eqa = np.concatenate([[base], eq.to_numpy()])
     dd = float(((peak - eqa) / peak).max() * 100)
     wins = df.loc[df["pnl_net"] > 0, "pnl_net"].sum()
     losses = -df.loc[df["pnl_net"] < 0, "pnl_net"].sum()
     m = {
         "n": n,
-        "net": net, "net_pct": net / BASE_CAPITAL * 100,
-        "net_ex_top": net_ex, "net_ex_top_pct": net_ex / BASE_CAPITAL * 100,
+        "net": net, "net_pct": net / base * 100,
+        "net_ex_top": net_ex, "net_ex_top_pct": net_ex / base * 100,
         "dd_pct": dd,
         "win": float((df["pnl_net"] > 0).mean() * 100),
         "pf": float(wins / losses) if losses > 0 else float("inf"),
@@ -415,7 +447,7 @@ def fitness(m: dict, min_trades: int = MIN_TRADES_FIT) -> float:
 
 def evaluate(data: SimData, p: dict, window: tuple[str, str],
              min_trades: int = MIN_TRADES_FIT) -> dict:
-    m = metrics(simulate(data, p, *window))
+    m = metrics(simulate(data, p, *window), p.get("base", BASE_CAPITAL))
     m["fitness"] = fitness(m, min_trades) if m["n"] else -999.0
     return m
 

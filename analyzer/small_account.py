@@ -27,8 +27,11 @@ from . import backtest_filter, price_cache, realbacktest
 
 CAPITAL = 200_000
 RISK_PCT = 0.015            # 每筆最多虧總資金 1.5%（= 3,000 元）
-MAX_POSITIONS = 3
-MAX_PER_POSITION = 70_000
+# ★ 2026-12-21：3 檔 x 7 萬 → 10 檔 x 2 萬。最多 3 檔時大部分訊號跟不到、
+# 結果最靠運氣；walk-forward 訓練 +2.39% → +5.23%、驗證 -0.52% → -0.16%，
+# 拿掉最大單筆與回撤也較佳。2 萬的手續費 28 元 > 低消 20，不被低消吃成本。
+MAX_POSITIONS = 10
+MAX_PER_POSITION = 20_000
 MIN_ORDER = 5_000           # 單筆低於此金額不下（手續費低消占比過高）
 FEE_RATE = 0.001425
 MIN_FEE = 20                # 保守值；許多券商零股低消 1 元，實際成本會更低
