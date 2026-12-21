@@ -172,7 +172,7 @@ def prepare(start: str, end: str, fetch: bool = True,
         r = backtest_filter.detect_regime(as_of_date=a)
         hd, _ = backtest_filter.recommended_hold_days(r)
         regime[a] = (bool(r.allow_long), bool(r.allow_short),
-                     float(r.capital_scale or 0), int(hd))
+                     float(r.capital_scale or 0), int(hd), r.label)
 
     # 只載入「最寬門檻下可能被選到」的候選股 K 線
     lo_long = min(GRID["min_long"])
@@ -319,6 +319,10 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
     sides = ("long",) if p.get("long_only") else ("long", "short")
     max_pos = p.get("max_pos")
     min_fee = p.get("min_fee", 0)
+    if "bear_long_scale" in p:
+        bear_long_scale = p["bear_long_scale"]
+    else:                                # 預設：與實盤一致
+        bear_long_scale = getattr(backtest_filter, "BEAR_LONG_SCALE", 0.0)
     if "ban_pause" in p:
         ban_pause = p["ban_pause"]
     else:                                # 預設：與實盤 daily_report 一致
@@ -330,19 +334,24 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
         e = data.next_day.get(a)
         if e is None:
             continue
-        allow_l, allow_s, scale0, hd0 = data.regime[a]
+        allow_l, allow_s, scale0, hd0 = data.regime[a][:4]
+        reg_label = data.regime[a][4] if len(data.regime[a]) > 4 else ""
         risk = data.us_risk.get(a)
         hd = max(3, int(round(hd0 * hold_mult)))
 
         # --- 1. 兩個方向的候選與想要的金額 ---
         plan = {}
         for side in sides:
-            if not (allow_l if side == "long" else allow_s):
+            scale_override = None
+            if (side == "long" and not allow_l and bear_long_scale
+                    and reg_label == "bear"):
+                scale_override = bear_long_scale   # 強空頭也允許少量做多
+            elif not (allow_l if side == "long" else allow_s):
                 continue
             if (side == "short" and ban_pause
                     and realbacktest.short_ban_active(e)):
                 continue                     # 禁空令期間暫停做空
-            scale = scale0
+            scale = scale0 if scale_override is None else scale_override
             if side == "long":
                 if risk == "high":
                     continue
