@@ -665,6 +665,45 @@ def _section_disposal() -> str:
     return body
 
 
+def _capital_plan() -> dict:
+    """今日各方向可動用資金 —— 資金配置建議與 09:08 鎖單共用同一份計算.
+
+    ★ 2026-12-21 修正兩件事：
+    1. 基準資金：舊版 = 100 萬 x (1 + total_return_net_pct)，但那個報酬率
+       以 100 萬為分母、實際同時在場平均 342 萬、最高 703 萬 → 基準被灌成
+       196.7 萬。改用「以最高動用資金計」的報酬換算（≈ 113.7 萬），
+       等於「把每筆部位等比縮小到從不超過自有資金」的帳戶規模。
+    2. 可用資金：舊版每天都以整筆基準配置，沒扣掉還在場的舊單。
+       現在 可用 = 基準 - 在場部位；兩個方向想要的金額超過可用時等比下修，
+       可用為 0 就不開新倉（紙上鎖單也一樣，建議 = 鎖單）。
+    """
+    base = float(realbacktest.TRACK_RESET_CAPITAL)
+    cap_note = f"起始 {base/10000:.0f} 萬（08-05 重置）"
+    try:
+        cu = performance.capital_usage(since=realbacktest.TRACK_RESET_DATE)
+        if cu and cu["peak_exposure"] > 0:
+            ret = cu["ret_on_peak_pct"]
+            base = realbacktest.TRACK_RESET_CAPITAL * (1 + ret / 100)
+            cap_note = (f"≈ <b>{base/10000:.1f} 萬</b>"
+                        f"（100 萬起，以實際動用資金計 {ret:+.2f}%）")
+    except Exception:
+        pass
+    open_amt, open_n = performance.open_exposure()
+    available = max(0.0, base - open_amt)
+    want = {}
+    for side in ("long", "short"):
+        proceed = _LAST_PICKS.get(f"{side}_proceed")
+        scale = _LAST_PICKS.get(f"{side}_capital_scale", 1.0) or 0.0
+        n_picks = len(_LAST_PICKS.get(side) or [])
+        want[side] = base * scale if (proceed and n_picks and scale > 0) else 0.0
+    total = sum(want.values())
+    shrink = min(1.0, available / total) if total else 0.0
+    return {"base": base, "cap_note": cap_note, "open_amt": open_amt,
+            "open_n": open_n, "available": available, "want": want,
+            "shrink": shrink,
+            "side_capital": {k: v * shrink for k, v in want.items()}}
+
+
 def _section_capital_allocation() -> str:
     """資金配置建議 — 依當前 regime + Lv4 capital_scale + 推薦檔數.
 
@@ -680,22 +719,16 @@ def _section_capital_allocation() -> str:
         r = backtest_filter.detect_regime()
     except Exception:
         return ""
-    # ★ 累積資金追蹤 — 用 TRACK_RESET_DATE 起算的淨報酬（08-05 100 萬起算）
-    base_capital = realbacktest.TRACK_RESET_CAPITAL
-    cap_note = f"起始 {base_capital/10000:.0f} 萬（08-05 重置）"
-    try:
-        kpi = performance.summary_kpis(
-            initial_capital=1.0, since=realbacktest.TRACK_RESET_DATE)
-        if kpi and kpi.get("n_holdings", 0) > 0:
-            net_ret = kpi.get("total_return_net_pct", 0)
-            new_base = realbacktest.TRACK_RESET_CAPITAL * (1 + net_ret / 100)
-            cap_note = (f"08-05 起累積 ≈ <b>{new_base/10000:.1f} 萬</b> "
-                        f"(原 100 萬 → 淨 {net_ret:+.2f}%)")
-            base_capital = new_base
-    except Exception:
-        pass
+    cp = _capital_plan()
+    base_capital, available = cp["base"], cp["available"]
+    want, shrink, total_want = cp["want"], cp["shrink"], sum(cp["want"].values())
     lines = [f"\n💵 <b>資金配置建議</b>（依當前 regime 動態）"]
-    lines.append(f"   大盤：{r.label_zh}　基準資金：{cap_note}")
+    lines.append(f"   大盤：{r.label_zh}　基準資金：{cp['cap_note']}")
+    lines.append(f"   在場部位：<b>{cp['open_n']} 檔 {cp['open_amt']/10000:.1f} 萬</b>"
+                 f"　可用：<b>{available/10000:.1f} 萬</b>")
+    if total_want and available <= 0:
+        lines.append("   <b>⚠️ 資金已滿：在場部位已達基準資金，今日不建議新開倉</b>"
+                     "（系統紙上帳仍照常記錄，但實盤跟單請等舊單出場）")
 
     for side, zh, emoji in (("long", "做多", "🚀"), ("short", "做空", "🐻")):
         proceed = _LAST_PICKS.get(f"{side}_proceed")
@@ -705,11 +738,16 @@ def _section_capital_allocation() -> str:
         if not proceed or n_picks == 0 or scale <= 0:
             lines.append(f"   {emoji} {zh}：<b>0%</b>（跳過此方向）")
             continue
-        side_capital = base_capital * scale
+        if available <= 0:
+            lines.append(f"   {emoji} {zh}：<b>0 萬</b>（資金已滿）")
+            continue
+        side_capital = want[side] * shrink
         per_stock = side_capital / n_picks
+        if shrink < 1:
+            lines.append(f"   <i>{zh}原建議 {want[side]/10000:.0f} 萬，"
+                         f"扣除在場部位後下修</i>")
         lines.append(
-            f"   {emoji} {zh}：<b>{scale*100:.0f}%</b> = "
-            f"<b>{side_capital/10000:.0f} 萬</b> ｜ "
+            f"   {emoji} {zh}：<b>{side_capital/10000:.1f} 萬</b> ｜ "
             f"{n_picks} 檔 → 每檔 <b>{per_stock/10000:.1f} 萬</b> ｜ "
             f"持有上限 {hd} 日（出場以 MA 移動停利為主）"
         )
@@ -774,6 +812,20 @@ def _section_track_record() -> str:
             else:
                 alpha_str = (f"\n   📈 累積淨報酬：<b>{sys_net:+.2f}%</b>")
             extra_lines.append(alpha_str)
+            # ★ 2026-12-21：以實際同時動用的資金計算報酬
+            try:
+                cu = performance.capital_usage(since=RESET)
+                if cu and cu["peak_exposure"] > 0:
+                    extra_lines.append(
+                        f"   💼 實際動用資金：同時在場平均 "
+                        f"{cu['avg_exposure']/10000:.0f} 萬、最高 "
+                        f"{cu['peak_exposure']/10000:.0f} 萬"
+                        f"\n      以最高用量計報酬 <b>{cu['ret_on_peak_pct']:+.2f}%</b>"
+                        f"（以平均用量計 {cu['ret_on_avg_pct']:+.2f}%）"
+                        f"\n      <i>上面的 {sys_net:+.2f}% 以 100 萬為分母，"
+                        f"等於假設能同時動用數倍資金</i>")
+            except Exception as _e:
+                print(f"[capital_usage] {_e}", flush=True)
             # 風險調整
             sharpe = kpi.get("sharpe", 0)
             pf = kpi.get("profit_factor", 0)
@@ -1146,7 +1198,6 @@ def _auto_lock_today_picks(top_n: int) -> list[str]:
       報告本身仍在 08:30 正常推出，只有「鎖單」這個動作往後挪。
     """
     msgs = []
-    base_capital = 1_000_000
 
     waited = _wait_until_market_open()
     if waited:
@@ -1158,16 +1209,24 @@ def _auto_lock_today_picks(top_n: int) -> list[str]:
     if not is_open:
         msgs.append(f"⏭️ 今日非交易日，略過鎖單（{why}）")
         return msgs
+    # ★ 2026-12-21：鎖單金額 = 資金配置建議（扣掉在場部位後的可用資金），
+    # 紙上帳不再動用超過基準資金的錢 —— Track Record 從此描述真實可跟的帳戶。
+    cp = _capital_plan()
     for side in ("long", "short"):
         picks = _LAST_PICKS.get(side) or []
         if not picks or not _LAST_PICKS.get(f"{side}_proceed"):
             continue
-        scale = _LAST_PICKS.get(f"{side}_capital_scale", 1.0)
         hold_days = _LAST_PICKS.get(f"{side}_hold_days", 5)
+        side_cap = cp["side_capital"].get(side, 0.0)
+        if side_cap < 10_000:
+            msgs.append(f"{side}: skip（資金已滿：在場 "
+                        f"{cp['open_amt']/10000:.0f} 萬 / 基準 "
+                        f"{cp['base']/10000:.0f} 萬）")
+            continue
         try:
             sid = realbacktest.lock_session_auto(
                 side, picks,
-                capital=base_capital * scale,
+                capital=side_cap,
                 hold_days=hold_days,
                 note=f"08:30 daily (n={len(picks)}, maxhold={hold_days}d)",
             )

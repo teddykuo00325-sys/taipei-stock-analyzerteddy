@@ -276,6 +276,64 @@ def twii_matched_return(auto_only: bool = True,
     return pnl / TRACK_RESET_CAPITAL * 100
 
 
+def open_exposure(auto_only: bool = True) -> tuple[float, int]:
+    """目前仍在場的部位總額（以進場金額計）與檔數."""
+    total, n = 0.0, 0
+    for sess in realbacktest.list_sessions(status="open"):
+        if auto_only and not (sess.note or "").startswith(
+                realbacktest.AUTO_NOTE_PREFIX):
+            continue
+        for h in realbacktest.list_holdings(sess.id):
+            if h.exit_price is None and h.position_size:
+                total += float(h.position_size)
+                n += 1
+    return total, n
+
+
+def capital_usage(auto_only: bool = True,
+                  since: str | None = None) -> dict | None:
+    """系統實際同時動用的資金，以及「以實際用量計」的報酬率.
+
+    ★ 2026-12-21 新增：total_return_net_pct 以 TRACK_RESET_CAPITAL（100 萬）
+      為分母，但每天鎖單都各自配 100 萬 x capital_scale，session 並行時
+      同時在場的部位會遠超過 100 萬（08-05~12-18 平均 338 萬、最高 703 萬）。
+      照字面跟單需要準備的是「最高同時在場金額」，報酬率應以它為分母。
+    """
+    spans = []   # (進場日, 出場日或今天, 金額)
+    today = pd.Timestamp(date.today())
+    for status in ("closed", "open"):
+        for sess in realbacktest.list_sessions(status=status):
+            if auto_only and not (sess.note or "").startswith(
+                    realbacktest.AUTO_NOTE_PREFIX):
+                continue
+            if since and sess.lock_date < since:
+                continue
+            for h in realbacktest.list_holdings(sess.id):
+                if not h.position_size:
+                    continue
+                x = pd.Timestamp(h.exit_date) if h.exit_date else today
+                spans.append((pd.Timestamp(h.entry_date or sess.lock_date),
+                              x, float(h.position_size)))
+    if not spans:
+        return None
+    start = min(s[0] for s in spans)
+    days = pd.bdate_range(start, today)
+    exp = pd.Series(0.0, index=days)
+    for e, x, size in spans:
+        exp[(exp.index >= e) & (exp.index <= x)] += size
+    hd = holdings_df(auto_only=auto_only, since=since)
+    net = float(hd["pnl_net"].sum()) if not hd.empty else 0.0
+    peak = float(exp.max())
+    avg = float(exp[exp > 0].mean()) if (exp > 0).any() else 0.0
+    return {
+        "avg_exposure": avg, "peak_exposure": peak,
+        "peak_date": exp.idxmax().date().isoformat(),
+        "net_pnl": net,
+        "ret_on_peak_pct": net / peak * 100 if peak else 0.0,
+        "ret_on_avg_pct": net / avg * 100 if avg else 0.0,
+    }
+
+
 # ============================================================
 # 分群勝率
 # ============================================================
