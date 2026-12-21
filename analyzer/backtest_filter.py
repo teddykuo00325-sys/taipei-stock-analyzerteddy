@@ -445,3 +445,52 @@ def apply_all_filters(side: Literal["long", "short"],
         hold_days=hd, hold_days_note=hd_note,
         capital_scale=regime.capital_scale,
     )
+
+
+# ============================================================
+# ★ 2026-12-21：交易成本進入選股 —— 扣成本後的 R:R
+# ============================================================
+COST_HOLD_DAYS_EST = 10      # 估算借券費用的預期持有日曆天數
+
+
+def round_trip_cost_pct(side: str, hold_days: int = COST_HOLD_DAYS_EST) -> float:
+    """來回交易成本占進場價的比例（與 realbacktest.estimate_costs 同一組費率）.
+
+    做多：手續費 x2 + 證交稅 ≈ 0.585%
+    做空：再加借券費（年化 6% x 持有天數）≈ 0.75%（10 天）
+    """
+    from . import realbacktest as rb
+    c = 2 * rb.COMMISSION_RATE + rb.TAX_RATE_LONG
+    if side == "short":
+        c += rb.SHORT_BORROW_ANNUAL * hold_days / 365
+    return c
+
+
+def net_risk_reward(target, stop, side: str, entry=None, rr=None):
+    """扣掉來回成本後的 R:R = (目標距離 - 成本) / (停損距離 + 成本).
+
+    entry 未給時由毛 R:R 反推：rr = |T-E|/|E-S| → E = (T + rr x S) / (1 + rr)
+    （多空同式），讓只存了 rr/target/stop 的 signal_panel 也能算。
+    任一輸入缺值回 None（呼叫端比照毛 R:R 缺值的處理）。
+    """
+    import math as _m
+    try:
+        if target is None or stop is None:
+            return None
+        t, s_ = float(target), float(stop)
+        if entry is None:
+            if rr is None or not _m.isfinite(float(rr)):
+                return None
+            e = (t + float(rr) * s_) / (1 + float(rr))
+        else:
+            e = float(entry)
+        if not all(_m.isfinite(x) for x in (t, s_, e)) or e <= 0:
+            return None
+        c = e * round_trip_cost_pct(side)
+        reward, risk = abs(t - e), abs(e - s_)
+        if risk + c <= 0:
+            return None
+        return round((reward - c) / (risk + c), 2)
+    except (TypeError, ValueError):
+        return None
+

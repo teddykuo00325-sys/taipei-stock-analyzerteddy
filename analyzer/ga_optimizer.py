@@ -190,7 +190,7 @@ def prepare(start: str, end: str, fetch: bool = True,
 
     long_rows, short_rows = {}, {}
     cols = ["code", "close", "score", "raw_score", "tiebreak", "industry",
-            "wave", "granville", "rr"]
+            "wave", "granville", "rr", "target", "rr_stop"]
     for a, g in panel.groupby("asof"):
         g = g.copy()
         g["raw_score"] = g["raw_score"].fillna(g["score"])
@@ -223,7 +223,7 @@ def _select(rows: list, side: str, p: dict) -> list:
     cand = cand[:max(top_n * 3, 15)]
     accepted, ind_cnt = [], {}
     for r in cand:
-        code, close, score, raw, tb, ind, wave, gv, rr = r
+        code, close, score, raw, tb, ind, wave, gv, rr = r[:9]
         if side == "long" and score < backtest_filter.SCORE_LONG_MIN:
             continue
         if side == "short" and score > backtest_filter.SCORE_SHORT_MAX:
@@ -245,9 +245,23 @@ def _select(rows: list, side: str, p: dict) -> list:
                 continue
         accepted.append(r)
         ind_cnt[ind] = ind_cnt.get(ind, 0) + 1
-    out = [r for r in accepted
-           if r[8] is None or (isinstance(r[8], float) and math.isnan(r[8]))
-           or r[8] >= p["min_rr"]]
+    if "rr_net" in p:
+        use_net = p["rr_net"]
+    else:                                # 預設：與實盤 daily_report 一致
+        from . import daily_report
+        use_net = getattr(daily_report, "RR_NET", False)
+    out = []
+    for r in accepted:
+        rr = r[8]
+        if rr is None or (isinstance(rr, float) and math.isnan(rr)):
+            out.append(r)                # 缺值放行（與實盤一致）
+            continue
+        if use_net:
+            nr = backtest_filter.net_risk_reward(r[9], r[10], side, rr=rr)
+            if nr is not None:
+                rr = nr
+        if rr >= p["min_rr"]:
+            out.append(r)
     return out[:top_n]
 
 
