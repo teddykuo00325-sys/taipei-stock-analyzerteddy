@@ -702,6 +702,15 @@ walk-forward（訓練 09-17~11-18 / 驗證 11-19~12-17，GA 模擬器）：
   等於專挑當天走強的股票放空，62% 在 2 日內停損。N=8 很小，但機制清楚。
 - 11-23 起 regime 偏空，主系統沒有任何做多出場紀錄 → 這段時間績效全看空單
 
+**採取的行動：禁空令期間暫停主系統做空**（`daily_report.SHORT_BAN_PAUSE = True`）
+- `_section_picks` 在 `realbacktest.short_ban_active()` 時把 `rep_s.proceed` 設 False，
+  公開報告顯示「禁空令期間暫停做空」；鎖單、資金配置自動跟著不做空
+- `ga_optimizer.simulate` 同步（`ban_pause` 預設讀 `SHORT_BAN_PAUSE`）
+- 禁空令解除時只要填 `realbacktest.SHORT_BAN_UNTIL`，做空自動恢復
+- ⚠️ **依機制決定，不是依 walk-forward 驗證**：禁空令期間樣本太少。
+  模擬驗證期 9 筆 -1.21% → 3 筆 -0.15%，方向一致但不足以當證據
+- 已在場的空單照常依 MA10 出場，不受影響
+
 ### GH Actions Workflow 可靠性
 - `daily-tg-report.yml`: send step **50 min timeout**（2026-09-17 由 20 放寬，容納等到 09:08 鎖單）+ retry step 20 min（with `/tmp/tg_sent_ok` marker 防雙推）
 - 兩支 workflow 都有 dedup（`_check_gh_runs_today` 用 run_number tiebreaker 避免並行 dispatch 死鎖）
@@ -790,6 +799,7 @@ python -c "from analyzer import realbacktest; print(realbacktest.track_record(si
 ## 變更紀錄
 
 - 2026-09-02 建立此檔（Claude 帳號轉換用）
+- 2026-12-21 禁空令期間暫停主系統做空（`SHORT_BAN_PAUSE`），解除禁空令自動恢復。
 - 2026-12-21 多空拆解：做空並未較差（結論反轉），但禁空令期間只空得到高開股、8 筆勝率 12%。
 - 2026-12-21 交易成本納入選股（扣成本 R:R）驗證四項全輸，實盤不採用；成本已降到毛利 25%。
 - 2026-12-21 部位改固定比例：主系統每筆 10%、小資 10 檔 x 2 萬（walk-forward 四項皆勝現行）。

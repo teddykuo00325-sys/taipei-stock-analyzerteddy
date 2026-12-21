@@ -328,6 +328,11 @@ DAILY_TOP_N = 5
 # walk-forward（09-17~12-18）訓練 +4.07% → +11.41%、驗證 -3.41% → -1.21%，
 # 拿掉最大單筆與回撤也都較佳。5% 訓練期輸現行，未採用。
 POSITION_FRAC = 0.10
+# ★ 2026-12-21：禁空令期間暫停主系統做空。只准在平盤以上放空 → 實際空到的
+# 87.5% 是開盤走高的股票（進場平均高於昨收 +2.02%，禁空令前 42% / -0.21%），
+# 11-23 起 8 筆勝率 12%、平均 -3.53%、62% 兩日內停損。規則造成的選擇偏差，
+# 非訊號變差。禁空令解除（realbacktest.SHORT_BAN_UNTIL）後自動恢復。
+SHORT_BAN_PAUSE = True
 
 
 def _pick_trade_details(p: dict, side: str = "long") -> str:
@@ -495,6 +500,12 @@ def _section_picks(top_n: int = 4) -> str:
     elif us_risk["level"] == "medium":
         # 中風險 → 減碼 50%
         rep_l.capital_scale = (rep_l.capital_scale or 1.0) * 0.5
+
+    if (SHORT_BAN_PAUSE and rep_s.proceed
+            and realbacktest.short_ban_active()):
+        rep_s.proceed = False
+        rep_s.skip_reason = ("禁空令期間暫停做空（只准平盤以上放空，"
+                             "實際只空得到開盤走高的股票；11-23 起 8 筆勝率 12%）")
 
     # ★ 抓當前處置股 map — 用於推薦名單重疊警示
     try:

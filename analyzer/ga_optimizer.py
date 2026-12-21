@@ -319,6 +319,11 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
     sides = ("long",) if p.get("long_only") else ("long", "short")
     max_pos = p.get("max_pos")
     min_fee = p.get("min_fee", 0)
+    if "ban_pause" in p:
+        ban_pause = p["ban_pause"]
+    else:                                # 預設：與實盤 daily_report 一致
+        from . import daily_report
+        ban_pause = getattr(daily_report, "SHORT_BAN_PAUSE", False)
     for a in data.asofs:
         if a > asof_to:
             break
@@ -334,6 +339,9 @@ def simulate(data: SimData, p: dict, asof_from: str, asof_to: str) -> list[dict]
         for side in sides:
             if not (allow_l if side == "long" else allow_s):
                 continue
+            if (side == "short" and ban_pause
+                    and realbacktest.short_ban_active(e)):
+                continue                     # 禁空令期間暫停做空
             scale = scale0
             if side == "long":
                 if risk == "high":
