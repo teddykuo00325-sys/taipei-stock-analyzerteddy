@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -127,6 +128,13 @@ def _store(code: str, df: pd.DataFrame) -> int:
 
     rows = []
     for dt, r in df.iterrows():
+        # 收盤非有限數（Yahoo 偶發 NaN 佔位列）不寫入 —— 增量更新會重抓
+        # 最後一天（2026-12-21），不能讓 NaN 蓋掉已存的正常 K 線
+        try:
+            if not math.isfinite(float(r[col_map["close"]])):
+                continue
+        except Exception:
+            continue
         try:
             date_str = (dt.strftime("%Y-%m-%d") if hasattr(dt, "strftime")
                         else str(pd.Timestamp(dt).date()))
@@ -230,7 +238,10 @@ def get(code: str, period: str = "1y",
     else:
         latest_dt = datetime.strptime(latest, "%Y-%m-%d").date()
         if latest_dt < today:
-            start = (latest_dt + timedelta(days=1)).isoformat()
+            # ★ 2026-12-21：連最後一天一起重抓 —— 盤中存進來的半根 K 線
+            # （例如 13:30 停損檢查）要在下次更新時被收盤值覆蓋，
+            # 否則會永久留在快取（實測 2317 12-15 量 704 萬，收盤後 2,552 萬）
+            start = latest_dt.isoformat()
             new_df = _fetch_single_since(bare, start)
             if not new_df.empty:
                 _store(bare, new_df)
@@ -308,12 +319,15 @@ def bulk_prepare(codes: Iterable[str],
 
     def _try_store(code: str, df: pd.DataFrame,
                    own_latest: str | None = None) -> int:
-        """Store helper：增量時只存比 own_latest 新的列."""
+        """Store helper：增量時只存 own_latest（含）之後的列.
+
+        含 own_latest 當天：覆蓋盤中存入的半根 K 線（2026-12-21）。
+        """
         if df is None or df.empty:
             return 0
         if own_latest:
             try:
-                df = df[df.index > pd.Timestamp(own_latest)]
+                df = df[df.index >= pd.Timestamp(own_latest)]
             except Exception:
                 pass
             if df.empty:
@@ -362,8 +376,7 @@ def bulk_prepare(codes: Iterable[str],
     # ----- 增量抓（同樣兩階段：.TW 失敗轉 .TWO）-----
     if need_incr:
         earliest_latest = min(latest_map[c] for c in need_incr)
-        incr_start_dt = (datetime.strptime(earliest_latest, "%Y-%m-%d").date()
-                         + timedelta(days=1))
+        incr_start_dt = datetime.strptime(earliest_latest, "%Y-%m-%d").date()
         incr_start = incr_start_dt.isoformat()
 
         tw_failed: list[str] = []

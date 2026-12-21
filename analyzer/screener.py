@@ -143,7 +143,9 @@ def _load_from_cache(code: str, period: str) -> pd.DataFrame | None:
 
 def _score_one_at_date(code: str, name: str, df_full: pd.DataFrame,
                         as_of_date: str,
-                        min_avg_volume_lots: int) -> dict | None:
+                        min_avg_volume_lots: int,
+                        chips: bool = False,
+                        etf_signal: dict | None = None) -> dict | None:
     """歷史回測版 _score_one：把 df 截斷到 as_of_date 之前再評分.
 
     跳過 chip 資料（institutional / margin / shareholders 都是 current-only）。
@@ -161,9 +163,17 @@ def _score_one_at_date(code: str, name: str, df_full: pd.DataFrame,
         avg_vol = float(df["volume"].tail(20).mean())
         if avg_vol < min_avg_volume_lots * 1000:
             return None
+        if chips:
+            # ★ 2026-12-21：重現實盤 08:30 的資料窗（price_cache.get period=6mo
+            # = 執行日往前 210 天）；籌碼由 chips_asof.as_of() 提供當日資料
+            run_day = cutoff + pd.offsets.BDay(1)   # 實盤在下一個交易日 08:30 跑
+            df = df[df.index >= run_day - pd.Timedelta(
+                days=price_cache.PERIOD_DAYS["6mo"] + 30)].dropna()
+            if len(df) < 60:
+                return None
         dff = indicators.add_all(df)
         d = diagnosis.diagnose(dff, code=code,
-                               include_chips=False, detailed=False)
+                               include_chips=chips, detailed=False)
         last = dff.iloc[-1]
         prev = dff.iloc[-2] if len(dff) >= 2 else last
         return {
@@ -191,19 +201,28 @@ def _score_one_at_date(code: str, name: str, df_full: pd.DataFrame,
             "風報比": d.risk_reward,
             "操作停損": getattr(d, "rr_stop", None),
             # 關鍵：tiebreak 用 as_of_date 當下 regime（不是今天）
-            "Tiebreak": _compute_tiebreak_at(dff, d, as_of_date),
+            "Tiebreak": _compute_tiebreak_at(
+                dff, d, as_of_date,
+                etf_signal=etf_signal, stock_code=code if chips else None),
         }
     except Exception:
         return None
 
 
-def _compute_tiebreak_at(df, diag, as_of_date: str) -> int:
-    """歷史回測版 tiebreak — 用 as_of_date 當下的 regime."""
+def _compute_tiebreak_at(df, diag, as_of_date: str,
+                        etf_signal: dict | None = None,
+                        stock_code: str | None = None) -> int:
+    """歷史回測版 tiebreak — 用 as_of_date 當下的 regime.
+
+    stock_code / etf_signal 給定時納入 I（籌碼集中）/ H（ETF 動向）維度。
+    """
     try:
         from . import tiebreaker, backtest_filter
         regime = backtest_filter.detect_regime(
             as_of_date=as_of_date).label
-        return tiebreaker.compute(df, diag, regime=regime).total
+        return tiebreaker.compute(df, diag, regime=regime,
+                                  etf_signal=etf_signal,
+                                  stock_code=stock_code).total
     except Exception:
         return 0
 
@@ -215,8 +234,12 @@ def screen_historical(
     pre_filter_lots_today: int = 200,
     progress_cb=None,
     limit: int | None = None,
+    chips: bool = False,
 ) -> dict:
     """以 as_of_date 那天的 K 線為基準跑選股（歷史回測用）.
+
+    chips=True（2026-12-21）：用 chips_asof 重現當天的法人、融資券、ETF 動向，
+    並套用與實盤相同的 6 個月資料窗 —— 評分接近當天 08:30 的實盤。
 
     使用 price_cache 既有資料；不會去 yfinance 取新資料。
     回傳結構同 screen()，但無 _diag/_df_tail（簡化）。
@@ -239,13 +262,23 @@ def screen_historical(
                    AND MAX(date) >= date(?, '-7 days')
         """, (as_of_date, as_of_date,
               pre_filter_lots_today * 1000, as_of_date)).fetchall()
+    if chips:
+        # ★ 2026-12-21：與實盤 universe.snapshot() 同規則 —— 4 碼代號、
+        # 依「當日」成交量排序取前 limit 檔（原本用 20 日均量，實鎖單有 37%
+        # 不在回補範圍內）
+        with price_cache._lock, price_cache._conn() as c:
+            rows = c.execute("""
+                SELECT code, volume FROM ohlcv
+                WHERE date = ? AND length(code) = 4
+                  AND code GLOB '[0-9][0-9][0-9][0-9]' AND volume >= ?
+            """, (as_of_date, pre_filter_lots_today * 1000)).fetchall()
     if not rows:
         return {"long": pd.DataFrame(), "short": pd.DataFrame(),
                 "full": pd.DataFrame(),
                 "total": 0, "passed": 0,
                 "as_of_date": as_of_date,
                 "industry_map": {}}
-    # 排序：as_of_date 當下日均量 desc
+    # 排序：as_of_date 當下日均量 desc（chips=True 時為當日成交量）
     rows.sort(key=lambda r: r[1], reverse=True)
     if limit:
         rows = rows[:limit]
@@ -276,18 +309,34 @@ def screen_historical(
     results: list[dict] = []
     done = 0
 
+    etf_map: dict = {}
+    if chips:
+        from . import chips_asof
+        etf_map = chips_asof.etf_signal_map(as_of_date)
+
     def _process(code: str) -> dict | None:
         try:
-            df = price_cache._load(code)
+            if chips:
+                from . import chips_asof
+                df = chips_asof.load_kline(code)
+            else:
+                df = price_cache._load(code)
             if df is None or df.empty:
                 return None
             return _score_one_at_date(
                 code, names.get(code, code), df, as_of_date,
-                min_avg_volume_lots)
+                min_avg_volume_lots, chips=chips,
+                etf_signal=etf_map.get(code))
         except Exception:
             return None
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    from contextlib import nullcontext
+    if chips:
+        from . import chips_asof
+        _ctx = chips_asof.as_of(as_of_date)
+    else:
+        _ctx = nullcontext()
+    with _ctx, ThreadPoolExecutor(max_workers=8) as ex:
         futures = {ex.submit(_process, c): c for c in codes}
         for fut in as_completed(futures):
             done += 1

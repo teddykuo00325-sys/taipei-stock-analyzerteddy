@@ -32,6 +32,9 @@ def main() -> int:
     ap.add_argument("--end", default=None)
     ap.add_argument("--limit", type=int, default=300,
                     help="每日評分檔數（雲端實盤是 300）")
+    ap.add_argument("--chips", action="store_true",
+                    help="（2026-12-21）用 chips_asof 回補當日法人／融資券／ETF 動向，"
+                         "並覆寫既有的 backfill 列（live 不動）")
     ap.add_argument("--warm", action="store_true",
                     help="回補前先用 yfinance 把近期活躍股 K 線補到最新")
     a = ap.parse_args()
@@ -44,14 +47,20 @@ def main() -> int:
         price_cache.bulk_prepare(codes, warm_period="2y", chunk_size=40)
 
     cal = price_cache._load("2330", start=a.start, end=a.end)
-    dates = [d.date().isoformat() for d in cal.index]
-    have = set(signal_panel.load_meta()["asof"])
+    # 排除休市佔位列（颱風假：量 0、四價相同）
+    dates = [d.date().isoformat() for d, v in zip(cal.index, cal["volume"]) if v > 0]
+    meta = signal_panel.load_meta()
+    if a.chips:   # 重做全部 backfill 日（live 日保留）
+        have = set(meta.loc[meta["source"] == "live", "asof"])
+    else:
+        have = set(meta["asof"])
     todo = [d for d in dates if d not in have]
     print(f"[backfill] {len(dates)} 個交易日，待補 {len(todo)} 日", flush=True)
     t0 = time.time()
     for i, d in enumerate(todo, 1):
         t = time.time()
-        r = screener.screen_historical(d, top_n=5, limit=a.limit)
+        r = screener.screen_historical(d, top_n=5, limit=a.limit,
+                                       chips=a.chips)
         asof, n = signal_panel.record(r["full"], source="backfill", asof=d)
         el = time.time() - t
         eta = (time.time() - t0) / i * (len(todo) - i) / 60

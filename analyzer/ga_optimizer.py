@@ -159,7 +159,12 @@ def prepare(start: str, end: str, fetch: bool = True,
     cal_px = _load_px("2330", px_start, end, fetch)
     if cal_px is None:
         raise ValueError("取不到 2330 K 線，無法建立交易日曆")
-    calendar = [d for d in cal_px.dates if d >= start]
+    # ★ 2026-12-21：排除休市佔位列（颱風假 Yahoo 會給量 0、四價相同的 K 線，
+    # 例如 10-23）—— 否則前一天的訊號會在休市日用前一天收盤價「進場」
+    cal_df = price_cache._load("2330", start=px_start)
+    dead = set(cal_df.index[cal_df["volume"] <= 0].strftime("%Y-%m-%d"))
+    calendar = [d for d in cal_px.dates if d >= start and d not in dead]
+    asofs = [a for a in asofs if a not in dead]
     next_day = {}
     for a in asofs:
         nxt = [d for d in calendar if d > a]
