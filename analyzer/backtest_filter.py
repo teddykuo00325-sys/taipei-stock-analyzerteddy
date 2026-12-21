@@ -54,6 +54,50 @@ _regime_lock = _threading.Lock()  # 防 detect_regime 多執行緒 race
 _REGIME_TTL = 1800  # 30 分鐘
 
 
+def _patch_twii_official(twii: pd.DataFrame, end: date,
+                         include_end: bool) -> pd.DataFrame:
+    """用證交所官方「市場成交資訊」補 yfinance 還沒有的加權指數收盤.
+
+    ★ 2026-12-21：Yahoo 的 ^TWII 日 K 要到隔天 08:30 之後才出現 →
+      週二到週五 08:30 的 regime 一直用「兩個交易日前」的收盤判斷
+      （週五的 K 線到週一早上已補上，所以只有週一正確）。
+      08-05~12-18 共 93 個交易日中，有 5 天因此允許的多空方向判錯
+      （例：12-01 應為弱空頭允多，實際用了舊資料判強空頭禁多）。
+    只補 Close（regime 只用 Close / MA20 / MA60），失敗就原樣回傳。
+    """
+    try:
+        import requests
+        last = twii.index[-1].date() if len(twii) else None
+        months = sorted({(end.year, end.month)}
+                        | ({(last.year, last.month)} if last else set()))
+        add = {}
+        for y, m in months:
+            r = requests.get(
+                "https://www.twse.com.tw/exchangeReport/FMTQIK",
+                params={"response": "json", "date": f"{y}{m:02d}01"},
+                timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            j = r.json()
+            for row in j.get("data") or []:
+                ry, rm, rd = (int(x) for x in row[0].split("/"))
+                d = date(ry + 1911, rm, rd)
+                close = float(str(row[4]).replace(",", ""))
+                if (last is None or d > last) and (
+                        d < end or (include_end and d == end)):
+                    add[d] = close
+        if not add:
+            return twii
+        tz = twii.index.tz if len(twii) else None
+        idx = pd.DatetimeIndex([pd.Timestamp(d) for d in sorted(add)])
+        if tz is not None:
+            idx = idx.tz_localize(tz)
+        extra = pd.DataFrame({"Close": [add[d] for d in sorted(add)]},
+                             index=idx)
+        return pd.concat([twii, extra]).sort_index()
+    except Exception as e:
+        print(f"[regime] 官方加權指數補值失敗：{e}", flush=True)
+        return twii
+
+
 def detect_regime(as_of_date: str | None = None) -> MarketRegime:
     """偵測加權指數 regime.
 
@@ -98,6 +142,15 @@ def detect_regime(as_of_date: str | None = None) -> MarketRegime:
                 "sideways", "整理（無資料）",
                 0, 0, 0, 0, True, True, 1.0,
                 "加權指數抓取失敗，預設整理"))
+        twii = twii[["Close"]].dropna()
+        if not as_of_date:
+            # 收盤（13:30 台北）前不用今天的盤中 K 線，regime 一律依前一交易日收盤
+            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+            _now = _dt.now(_tz(_td(hours=8)))
+            if (_now.hour, _now.minute) < (13, 30):
+                twii = twii[twii.index.date < _now.date()]
+        # 即時（as_of None）只補到昨天：今天尚未收盤；歷史日期補到當天
+        twii = _patch_twii_official(twii, end, include_end=bool(as_of_date))
         twii["MA20"] = twii["Close"].rolling(20).mean()
         twii["MA60"] = twii["Close"].rolling(60).mean()
         # 取 as_of_date 之前最後一根
@@ -109,6 +162,12 @@ def detect_regime(as_of_date: str | None = None) -> MarketRegime:
                 0, 0, 0, 0, True, True, 1.0,
                 "MA60 未成形"))
         last = twii.iloc[-1]
+        data_day = twii.index[-1]
+        _ret_inner = _ret
+
+        def _ret(r: "MarketRegime") -> "MarketRegime":   # noqa: F811
+            r.note = f"{r.note}（依 {data_day:%m-%d} 收盤）"
+            return _ret_inner(r)
         close = float(last["Close"])
         ma20 = float(last["MA20"])
         ma60 = float(last["MA60"])

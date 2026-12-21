@@ -33,7 +33,11 @@ def _regime_label_at(d: str) -> str:
     """
     try:
         from . import backtest_filter
-        r = backtest_filter.detect_regime(as_of_date=d)
+        # ★ 2026-12-21：鎖單在 08:30~09:08，當下只看得到「前一交易日」收盤。
+        # 舊版用 as_of=鎖單日 → 把鎖單當天收盤也算進去，標籤往後錯一天
+        # （例：11-13 的多單當下是整理盤，卻被標成強空頭）。
+        prev = (pd.Timestamp(d) - pd.Timedelta(days=1)).date().isoformat()
+        r = backtest_filter.detect_regime(as_of_date=prev)
         return r.label
     except Exception:
         return "unknown"
