@@ -76,6 +76,7 @@ Streamlit + Telegram 台股每日推播系統。GitHub Actions 每天 08:30 台�
 - `signal_panel.py` — 每日評分快照（GA 用）
 - `ga_optimizer.py` — 月度遺傳演算法策略檢查（只提案）
 - `small_account.py` — 小資零股波段 20 萬帳戶
+- `integrity.py` — 每日資料新鮮度守門 + 實盤／模擬選股比對（只回報、不阻擋）
 
 **資料抓取**（`analyzer/`）：
 - `price_cache.py` — K 線 yfinance + DB 快取
@@ -741,6 +742,30 @@ regime 一直用「兩個交易日前」的收盤判斷；週五 K 線到週一�
 強空頭 21 天裡分數 >= 85 的做多候選平均每天只有 1.2 檔。**regime 擋做多是對的**。
 模擬器保留 `bear_long_scale` 選項（預設讀 `backtest_filter.BEAR_LONG_SCALE`，未定義 = 0）。
 
+### 2026-12-21：**資料新鮮度守門 + 實盤／模擬比對**（`integrity.py`）
+
+過去 4 次嚴重問題都是「資料悄悄過期、系統照常推送」（09-17 試撮價、09-22 上櫃
+過期價、10-13 美股 NaN、12-21 regime 晚一天三個月沒人發現）。改成每天自動檢查。
+
+`daily_report.send_daily_report()` 在私人 addendum 之後呼叫 `integrity.run(_LAST_PICKS)`：
+**只回報、不阻擋**（守門本身出錯不該讓報告推不出去）；有異常才推私人 chat，
+正常只寫 GH Actions log（`守門 9 項全部正常`）。
+
+| 檢查 | 標準 |
+|---|---|
+| 加權指數（regime）| `MarketRegime.data_date`（新欄位）= 前一交易日 |
+| 個股 K 線 | 抽查 2330（上市）、6488（上櫃）= 前一交易日 |
+| 美股 費半 / S&P 500 / 10 檔個股 | = 台北昨天對應的美國交易日（美國假日會誤報，訊息有註明）|
+| 主動式 ETF 持股（主力 5 檔）| 落後前一交易日 <= 2 個交易日 |
+| regime：即時 vs 回算 | 08:30 判斷 = 以前一交易日收盤回算（12-21 的 bug 用這個就抓得到）|
+| 選股：實盤 vs 模擬 | 08:30 實際推薦 = `ga_optimizer._select` 對同日 `signal_panel` 的選擇 |
+| 選股快照 | `signal_panel` 最新實盤 asof = 前一交易日 |
+
+- 交易日曆用證交所 FMTQIK（颱風假、國定假日正確），抓不到退回平日推算
+- 實測：12-21 全部 9 項正常；注入「regime 晚一天」「實盤選股與模擬不同」都有抓到
+- ⚠️ 實盤 vs 模擬只驗過 1 個實盤日（12-21 做空 2329 兩邊一致）。若日後常誤報，
+  先查兩邊過濾條件差在哪，不要直接關掉
+
 ### GH Actions Workflow 可靠性
 - `daily-tg-report.yml`: send step **50 min timeout**（2026-09-17 由 20 放寬，容納等到 09:08 鎖單）+ retry step 20 min（with `/tmp/tg_sent_ok` marker 防雙推）
 - 兩支 workflow 都有 dedup（`_check_gh_runs_today` 用 run_number tiebreaker 避免並行 dispatch 死鎖）
@@ -831,6 +856,7 @@ python -c "from analyzer import realbacktest; print(realbacktest.track_record(si
 ## 變更紀錄
 
 - 2026-09-02 建立此檔（Claude 帳號轉換用）
+- 2026-12-21 新增資料新鮮度守門 + 實盤／模擬選股比對（`integrity.py`），有異常推私人。
 - 2026-12-21 修大盤 regime 晚一天（Yahoo ^TWII 延遲，改由證交所補）與 Track Record regime 標籤前視；
   強空頭做多驗證四項全輸（6 筆勝率 0%），不採用。
 - 2026-12-21 禁空令期間暫停主系統做空（`SHORT_BAN_PAUSE`），解除禁空令自動恢復。

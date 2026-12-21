@@ -1406,6 +1406,17 @@ def send_daily_report(top_n: int = 5,
     elif not private_chat:
         private_log.append("⏭️ 私人推送跳過（未設 TELEGRAM_CHAT_ID_PRIVATE）")
 
+    # ★ 2026-12-21：資料新鮮度守門 + 實盤／模擬比對（只回報、不阻擋）
+    if ok:
+        try:
+            from . import integrity
+            _send = ((lambda t: telegram_notify.send_long_to(
+                t, private_chat, parse_mode="HTML")) if private_chat else None)
+            _, integ_log = integrity.run(_LAST_PICKS, send=_send)
+            private_log.append(integ_log)
+        except Exception as e:
+            private_log.append(f"守門 EXC: {str(e)[:60]}")
+
     # 把 auto_track + 私人推送訊息附在回傳 msg 後面（給 GH Actions log 看）
     suffix_parts = []
     if expired_log:

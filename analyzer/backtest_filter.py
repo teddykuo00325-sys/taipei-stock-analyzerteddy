@@ -40,6 +40,7 @@ class MarketRegime:
     allow_short: bool
     capital_scale: float        # 0.0 ~ 1.0（整理時縮減）
     note: str
+    data_date: str = ""          # regime 依據的收盤日（2026-12-21 起）
 
 
 # 加權指數收盤 vs 移動平均（MA20-MA60 差距）判定 regime
@@ -167,6 +168,7 @@ def detect_regime(as_of_date: str | None = None) -> MarketRegime:
 
         def _ret(r: "MarketRegime") -> "MarketRegime":   # noqa: F811
             r.note = f"{r.note}（依 {data_day:%m-%d} 收盤）"
+            r.data_date = f"{data_day:%Y-%m-%d}"
             return _ret_inner(r)
         close = float(last["Close"])
         ma20 = float(last["MA20"])
