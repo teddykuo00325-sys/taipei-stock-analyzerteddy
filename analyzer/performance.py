@@ -229,26 +229,31 @@ def twii_benchmark(start: str, end: str,
 
 def twii_matched_return(auto_only: bool = True,
                           since: str | None = None) -> float | None:
-    """計算「若把 TWII 當標的、跟著系統的每筆 session 進出」的複利報酬 %.
+    """「同金額、同進出日、同方向改做加權指數」的累積報酬 %（固定本金加總）.
 
-    修 B2：Alpha 對比 TWII 若用 buy-and-hold (first→last) 會不公平，
-    因系統只在 session 內持倉，session 間可能有空窗。
-    改用「TWII 在系統每筆 session 期間的複利報酬」為對照基準。
+    ★ 2026-12-21 方法論修正（與 09-17 equity_curve 同一類錯誤）：
+      舊版把每個 session 期間的 TWII 漲跌「逐筆連乘」，但 session 是並行的
+      （平均約 5 個同時在場），同一段大盤跌幅被重複複利 → 08-05~12-18
+      算出 TWII -92.83%、Alpha +189.50%，明顯不合理。舊版也不分多空，
+      大盤下跌對空單其實是有利的。
+
+    新算法與 summary_kpis().total_return_net_pct 同口徑：
+      每筆已出場持股 → position_size × 方向 × TWII(進場日開盤 → 出場日收盤)
+      全部加總 ÷ TRACK_RESET_CAPITAL。
+    兩邊差額 = 選股本身的貢獻（大盤對照未扣成本，對系統是保守的比法）。
     """
-    s = sessions_df(auto_only=auto_only, since=since)
-    if s.empty:
+    h = holdings_df(auto_only=auto_only, since=since)
+    if h.empty:
+        return None
+    h = h[h["exit_date"].notna() & h["position_size"].notna()]
+    if h.empty:
         return None
     try:
         import yfinance as yf
-    except Exception:
-        return None
-    first = s["lock_date"].min()
-    last = s["exit_date"].max()
-    if not first or not last:
-        return None
-    try:
-        end_plus = (pd.Timestamp(last) + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
-        df = yf.Ticker("^TWII").history(start=first, end=end_plus)
+        first = pd.Timestamp(h["lock_date"].min())
+        last = pd.Timestamp(h["exit_date"].max()) + pd.Timedelta(days=3)
+        df = yf.Ticker("^TWII").history(start=first.strftime("%Y-%m-%d"),
+                                        end=last.strftime("%Y-%m-%d"))
         if df.empty:
             return None
         if df.index.tz is not None:
@@ -256,19 +261,19 @@ def twii_matched_return(auto_only: bool = True,
         df.index = pd.to_datetime(df.index).normalize()
     except Exception:
         return None
-    factor = 1.0
-    for _, sess in s.iterrows():
-        try:
-            e_dt = pd.Timestamp(sess["lock_date"]).normalize()
-            x_dt = pd.Timestamp(sess["exit_date"]).normalize()
-        except Exception:
-            continue
+    from .realbacktest import TRACK_RESET_CAPITAL
+    pnl = 0.0
+    for r in h.itertuples():
+        e_dt = pd.Timestamp(r.lock_date).normalize()
+        x_dt = pd.Timestamp(r.exit_date).normalize()
         seg = df[(df.index >= e_dt) & (df.index <= x_dt)]
-        if len(seg) < 2:
+        if seg.empty:
             continue
-        pct = float(seg["Close"].iloc[-1]) / float(seg["Close"].iloc[0]) - 1
-        factor *= 1 + pct
-    return (factor - 1) * 100
+        o = float(seg["Open"].iloc[0]) or float(seg["Close"].iloc[0])
+        ret = float(seg["Close"].iloc[-1]) / o - 1
+        sign = 1 if r.side == "long" else -1
+        pnl += float(r.position_size) * sign * ret
+    return pnl / TRACK_RESET_CAPITAL * 100
 
 
 # ============================================================

@@ -767,9 +767,9 @@ def _section_track_record() -> str:
             if twii_ret is not None:
                 alpha = sys_net - twii_ret
                 alpha_icon = "🔴" if alpha > 0 else "🟢"
-                alpha_str = (f"\n   {alpha_icon} 累積 vs TWII（同期進出）："
+                alpha_str = (f"\n   {alpha_icon} 累積 vs 大盤（同金額同進出同方向）："
                              f"系統 <b>{sys_net:+.2f}%</b> ｜ "
-                             f"TWII {twii_ret:+.2f}% ｜ "
+                             f"改做加權指數 {twii_ret:+.2f}% ｜ "
                              f"Alpha <b>{alpha:+.2f}%</b>")
             else:
                 alpha_str = (f"\n   📈 累積淨報酬：<b>{sys_net:+.2f}%</b>")
