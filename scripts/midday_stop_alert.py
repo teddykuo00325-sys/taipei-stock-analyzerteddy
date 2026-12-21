@@ -121,10 +121,26 @@ def _format_tg_message(triggered: dict, sessions_map: dict) -> str:
             by_code[key]["sessions"].append((sid, exit_p, reason))
 
     unique_n = len(by_code)
+
+    # ★ 2026-12-21：同一條 MA 出場線，賺錢出場是停利、賠錢出場才是停損。
+    # 舊版一律標「停損」，但 09-22 後 114 筆出場有 48% 是獲利出場。
+    import re as _re
+
+    def _gain(reason: str):
+        m = _re.search(r"相對進場 ([+-]?[\d.]+)%", reason or "")
+        return float(m.group(1)) if m else None
+
+    def _role(reason: str) -> str:
+        g = _gain(reason)
+        return "停利" if (g is not None and g > 0) else "停損"
+
+    n_tp = sum(1 for d in by_code.values()
+               if _role(d["sessions"][0][2]) == "停利")
+    n_sl = unique_n - n_tp
     lines = [
-        f"⚠️ <b>{now} 盤中停損 Alert</b>",
+        f"⚠️ <b>{now} 盤中出場通知</b>",
         "━━━━━━━━━━━━━━━━━━━",
-        f"🛑 觸發 <b>{unique_n}</b> 檔標的觸及 MA10 停損"
+        f"觸發 <b>{unique_n}</b> 檔：停利 <b>{n_tp}</b>、停損 <b>{n_sl}</b>"
         + (f"（共 {total} 筆跨 session）" if total > unique_n else ""),
         "",
     ]
@@ -139,7 +155,6 @@ def _format_tg_message(triggered: dict, sessions_map: dict) -> str:
         name = data["name"]
         side = data["side"]
         sess_list = data["sessions"]
-        emoji = "🛑" if side == "long" else "↩️"
         side_zh = "做多" if side == "long" else "做空"
 
         # 集中風險警示
@@ -151,9 +166,11 @@ def _format_tg_message(triggered: dict, sessions_map: dict) -> str:
         # 取代表性 exit（各 session 應該接近，用第一筆）
         rep_sid, rep_exit, rep_reason = sess_list[0]
         session_ids = ", ".join(f"#{s[0]}" for s in sess_list)
+        role = _role(rep_reason)
+        emoji = "✅" if role == "停利" else "🛑"
 
         lines.append(
-            f"{emoji} <b>{code} {name}</b> ({side_zh}) "
+            f"{emoji} <b>{role}</b> <b>{code} {name}</b> ({side_zh}) "
             f"@ {rep_exit:.2f}{concentration}"
         )
         lines.append(f"   <i>{rep_reason}</i>")

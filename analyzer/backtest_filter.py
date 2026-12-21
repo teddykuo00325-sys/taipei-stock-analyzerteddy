@@ -197,6 +197,45 @@ def recommended_hold_days(regime: MarketRegime,
 TRAIL_TIGHTEN_PCT = 10.0
 
 
+def exit_levels(df: pd.DataFrame, side: str,
+                entry_price: float) -> dict | None:
+    """持股的出場價位（給 TG 顯示用，規則與 check_technical_stop 完全相同）.
+
+    系統只有一條出場線：收盤跌破（空單：突破）MA10，未實現獲利 >= 收緊點後改用 MA5。
+    這條線若已高於進場價（空單：低於）→ 出場時鎖住獲利 = 停利；否則 = 停損。
+
+    回傳 {close, gain_pct, ref_name, ref, role, line_gain_pct, tighten_price, tightened}
+    """
+    if df is None or df.empty or "ma10" not in df.columns or not entry_price:
+        return None
+    last = df.iloc[-1]
+    close = float(last["close"])
+    if pd.isna(last["ma10"]) or close <= 0:
+        return None
+    ma10 = float(last["ma10"])
+    ma5 = float(last["ma5"]) if ("ma5" in df.columns
+                                 and not pd.isna(last["ma5"])) else None
+    long_ = side == "long"
+    gain = ((close / entry_price - 1) * 100 if long_
+            else (entry_price / close - 1) * 100)
+    tightened = gain >= TRAIL_TIGHTEN_PCT and ma5 is not None
+    ref_name, ref = ("MA5", ma5) if tightened else ("MA10", ma10)
+    line_gain = ((ref / entry_price - 1) * 100 if long_
+                 else (entry_price / ref - 1) * 100)
+    tighten_price = (entry_price * (1 + TRAIL_TIGHTEN_PCT / 100) if long_
+                     else entry_price / (1 + TRAIL_TIGHTEN_PCT / 100))
+    # 出場線離進場價 0.5% 以內 → 保本（避免 +0.0% 被標成停利）
+    role = ("停利" if line_gain >= 0.5 else
+            "保本" if line_gain > -0.5 else "停損")
+    breached = (close < ref) if long_ else (close > ref)
+    return {
+        "close": close, "gain_pct": gain, "ref_name": ref_name, "ref": ref,
+        "role": role, "breached": breached,
+        "line_gain_pct": line_gain, "tighten_price": tighten_price,
+        "tightened": tightened,
+    }
+
+
 def check_technical_stop(df: pd.DataFrame, side: str,
                           entry_price: float,
                           trail: bool = True) -> tuple[bool, str]:

@@ -313,13 +313,18 @@ def section_public(plan_result: dict, regime_zh: str = "") -> str:
             if last is None:
                 lines.append(f" ・{r.code} {r.name} {r.shares:,} 股，成本 {r.entry_price:,.2f}")
                 continue
-            gain = (last / r.entry_price - 1) * 100
-            ref_nm, ref = "MA10", float(df["ma10"].iloc[-1])
-            if gain >= backtest_filter.TRAIL_TIGHTEN_PCT and not pd.isna(df["ma5"].iloc[-1]):
-                ref_nm, ref = "MA5", float(df["ma5"].iloc[-1])
+            lv = backtest_filter.exit_levels(df, "long", r.entry_price)
+            if not lv:
+                lines.append(f" ・{r.code} {r.name} {r.shares:,} 股，成本 {r.entry_price:,.2f}")
+                continue
             lines.append(
                 f" ・{r.code} {r.name} {r.shares:,} 股，成本 {r.entry_price:,.2f}，"
-                f"昨收 {last:,.2f}（{gain:+.1f}%），收盤跌破 {ref_nm} {ref:,.2f} 出場")
+                f"昨收 {last:,.2f}（{lv['gain_pct']:+.1f}%）")
+            lines.append(
+                f"    {lv['role']}：收盤跌破 {lv['ref_name']} {lv['ref']:,.2f} 出場"
+                f"（約 {lv['line_gain_pct']:+.1f}%）"
+                + ("" if lv["tightened"] else
+                   f"；漲到 {lv['tighten_price']:,.2f} 後改用 MA5 收緊"))
 
     cl = positions(open_only=False)
     if not cl.empty:

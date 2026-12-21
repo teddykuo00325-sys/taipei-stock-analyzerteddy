@@ -828,7 +828,76 @@ def _section_realbacktest() -> str:
             f"｜ P&L <b>{pnl:+,.0f}</b> ({pnl_pct:+.2f}%) "
             f"｜ 勝 {win} 負 {lose}"
         )
+    # ★ 2026-12-21：逐檔列出持股與出場價位（停損 / 停利）
+    hold = _holdings_exit_lines(sessions)
+    if hold:
+        lines.append(hold)
     return "\n".join(lines)
+
+
+def _ref_target(code: str, side: str, dff) -> float | None:
+    """以今日 K 線重算的參考目標價；只在獲利方向上才回傳."""
+    try:
+        from . import diagnosis
+        d = diagnosis.diagnose(dff, code=code, include_chips=False,
+                               detailed=False)
+        t = getattr(d, "target_price", None)
+        close = float(dff["close"].iloc[-1])
+        if t and ((side == "long" and t > close)
+                  or (side == "short" and t < close)):
+            return float(t)
+    except Exception:
+        pass
+    return None
+
+
+def _holdings_exit_lines(sessions) -> str:
+    """目前持有的每一檔：進場、現價、出場線（標明停損或停利）、收緊點、參考目標."""
+    from . import indicators
+    rows = []
+    for sess in sessions:
+        for h in realbacktest.list_holdings(sess.id):
+            if h.exit_price is not None:
+                continue
+            rows.append((sess, h))
+    if not rows:
+        return ""
+    out = [f"\n📌 <b>目前持有 {len(rows)} 檔與出場價位</b>"]
+    for sess, h in sorted(rows, key=lambda x: x[1].entry_date):
+        side_zh = "多" if sess.side == "long" else "空"
+        name = _resolve_name(h.code, h.name)
+        head = (f"   <b>{h.code} {html.escape(name)}</b>（{side_zh}）"
+                f"{h.entry_date[5:]} 進 {h.entry_price:,.2f}")
+        try:
+            dff = indicators.add_all(price_cache_load(h.code))
+            lv = backtest_filter.exit_levels(dff, sess.side, h.entry_price)
+        except Exception:
+            lv, dff = None, None
+        if not lv:
+            out.append(head + "　<i>（取不到 K 線）</i>")
+            continue
+        brk = "跌破" if sess.side == "long" else "突破"
+        out.append(f"{head}　現 {lv['close']:,.2f}（{lv['gain_pct']:+.1f}%）")
+        out.append(
+            f"      {lv['role']}：收盤{brk} {lv['ref_name']} "
+            f"<b>{lv['ref']:,.2f}</b> 出場（約 {lv['line_gain_pct']:+.1f}%）")
+        if lv.get("breached"):
+            out.append(f"      ⚠️ 現價已{brk}出場線，收盤若仍在線{'下' if sess.side == 'long' else '上'}方就出場")
+        if lv["tightened"]:
+            out.append(f"      已獲利 {backtest_filter.TRAIL_TIGHTEN_PCT:.0f}% 以上，"
+                       f"出場線已收緊到 MA5")
+        else:
+            out.append(f"      到 {lv['tighten_price']:,.2f}（+"
+                       f"{backtest_filter.TRAIL_TIGHTEN_PCT:.0f}%）後改用 MA5 收緊停利")
+        tgt = _ref_target(h.code, sess.side, dff)
+        if tgt:
+            out.append(f"      參考目標 {tgt:,.2f}（系統不在目標價出場，只作參考）")
+    return "\n".join(out)
+
+
+def price_cache_load(code: str):
+    from . import price_cache
+    return price_cache._load(code)
 
 
 # ETF 持股資料最多可落後幾天，超過就不顯示（視為已停更）
