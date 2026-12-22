@@ -179,48 +179,54 @@ def _section_us_market() -> str:
 
 
 def _section_commodities() -> str:
-    """國際商品 + 展寬貴金屬牌價."""
-    lines: list[str] = []
+    """國際商品（黃金、白銀、原油、匯率）.
+
+    2026-12-22：展寬貴金屬牌價移出日報，改由 scripts/send_gold_price.py
+    週一～週六 11:20 獨立推送。抓取失敗時顯示一行說明（原本整段直接消失）。
+    """
     # === 國際商品（yfinance + stooq）— 包 timeout 防 hang ===
     intl = _with_timeout(marketdata.fetch_international, timeout=30, default={})
-    if intl is None:
-        intl = {}
-    if intl:
-        lines.append("\n💎 <b>國際商品行情</b>")
-        # 取我們要的 4 個 + 匯率
-        order = [
-            ("gold",    "🥇 黃金",    "USD/oz"),
-            ("silver",  "🥈 白銀",    "USD/oz"),
-            ("brent",   "🛢 布蘭特",  "USD"),
-            ("wti",     "🛢 西德州",  "USD"),
-            ("usd_twd", "💵 美元/台幣", ""),
-            ("jpy_twd", "💴 日圓/台幣", ""),
-        ]
-        for key, label, unit in order:
-            q = intl.get(key)
-            if not q:
-                continue
-            arrow = "🔴" if q.change >= 0 else "🟢"
-            unit_str = f" {unit}" if unit else ""
-            lines.append(
-                f"   {arrow} {label}　<b>{q.price:,.{q.precision}f}</b>"
-                f"{unit_str}　"
-                f"({q.change:+.{q.precision}f} / {q.change_pct:+.2f}%)"
-            )
+    if not intl:
+        return "\n💎 <b>國際商品行情</b>：⚪ 本次抓取失敗"
+    lines = ["\n💎 <b>國際商品行情</b>"]
+    order = [
+        ("gold",    "🥇 黃金",    "USD/oz"),
+        ("silver",  "🥈 白銀",    "USD/oz"),
+        ("brent",   "🛢 布蘭特",  "USD"),
+        ("wti",     "🛢 西德州",  "USD"),
+        ("usd_twd", "💵 美元/台幣", ""),
+        ("jpy_twd", "💴 日圓/台幣", ""),
+    ]
+    for key, label, unit in order:
+        q = intl.get(key)
+        if not q:
+            continue
+        arrow = "🔴" if q.change >= 0 else "🟢"
+        unit_str = f" {unit}" if unit else ""
+        lines.append(
+            f"   {arrow} {label}　<b>{q.price:,.{q.precision}f}</b>"
+            f"{unit_str}　"
+            f"({q.change:+.{q.precision}f} / {q.change_pct:+.2f}%)"
+        )
+    return "\n".join(lines)
 
-    # === 展寬貴金屬當日回收牌價 (gck99.com.tw) ===
-    try:
-        gck = marketdata.fetch_gck99()
-    except Exception:
-        gck = {}
-    if gck:
-        valid = {k: v for k, v in gck.items()
-                 if not k.startswith("_") and v != "N/A"}
-        if valid:
-            lines.append("\n💰 <b>展寬貴金屬當日回收牌價</b>")
-            for k, v in valid.items():
-                lines.append(f"   • <b>{k}</b>：{v}")
 
+def gold_price_message(now: datetime | None = None) -> str | None:
+    """展寬貴金屬當日回收牌價（獨立推送用）；全部抓不到回 None."""
+    gck = marketdata.fetch_gck99(max_age_sec=0)
+    valid = {k: v for k, v in gck.items()
+             if not k.startswith("_") and v != "N/A"}
+    if not valid:
+        return None
+    now = now or _now_tpe()
+    wd = "一二三四五六日"[now.weekday()]
+    lines = [f"💰 <b>展寬貴金屬當日回收牌價</b>",
+             f"{now:%Y-%m-%d %H:%M}（星期{wd}）", ""]
+    for k, v in valid.items():
+        lines.append(f"• <b>{k}</b>：{v}")
+    lines += ["", "資料來源：展寬 gck99.com.tw",
+              "☁️ 雲端推送 ｜ by Teddy 中央印製廠_台北股市分析器", "",
+              DISCLAIMER]
     return "\n".join(lines)
 
 

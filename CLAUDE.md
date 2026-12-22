@@ -32,6 +32,8 @@ Streamlit + Telegram 台股每日推播系統。GitHub Actions 每天 08:30 台�
         └─ 顯示選股 / 回測 / 診斷 / Track Record
 
 雲端 GH Actions ─┬─ 08:30 daily-tg-report.yml   → scripts/send_daily_report.py → TG
+                ├─ 11:20 gold-price.yml（週一～六）→ scripts/send_gold_price.py → TG（公開，展寬牌價）
+                │     （cron-job.org 觸發；GH schedule 當備援，script 內 dedup）
                 ├─ 13:30 midday-stop-alert.yml → scripts/midday_stop_alert.py  → TG (私人)
                 └─ 每月 1 日 14:30 monthly-ga-review.yml → scripts/monthly_ga_review.py → TG (私人)
                    （月頻用 GH 內建 schedule，延遲無所謂）
@@ -1013,6 +1015,8 @@ python -c "from analyzer import realbacktest; print(realbacktest.track_record(si
 ## 變更紀錄
 
 - 2026-09-02 建立此檔（Claude 帳號轉換用）
+- 2026-12-22 展寬貴金屬牌價移出 08:30 日報，改週一～六 11:20 獨立推公開頻道（gold-price.yml）；
+  日報國際商品抓取失敗時改顯示一行說明（原本整段消失，12-02、12-22 都發生過）。
 - 2026-12-22 集保股權分散週資料：修好每週收集（原本無排程寫入，停在 06-05）並回補 09 月起歷史；
   I 維驗證 92 筆單完全相同，維持不計入 Tiebreak。
 - 2026-12-21 融資 5/20 日趨勢：修 GH 歷史恆空與日期錯位，walk-forward 四項只贏一項
