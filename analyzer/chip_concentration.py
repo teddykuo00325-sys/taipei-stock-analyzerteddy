@@ -89,6 +89,26 @@ def _weekly_totals(code: str) -> list[tuple[str, int]]:
     return out
 
 
+MAX_WEEK_GAP_DAYS = 10         # 相鄰兩筆週資料最多隔幾天（國定假日會讓週資料日提前）
+
+
+def _contiguous_tail(totals: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """只留最後一段「每週都有資料」的連續紀錄.
+
+    2026-12-22：DB 中間缺週時（例如只回補過部分週），原本會拿最新一週跟
+    幾個月前那筆比，算出假的週變化。
+    """
+    if not totals:
+        return totals
+    i = len(totals) - 1
+    while i > 0:
+        gap = (pd.Timestamp(totals[i][0]) - pd.Timestamp(totals[i - 1][0])).days
+        if gap > MAX_WEEK_GAP_DAYS:
+            break
+        i -= 1
+    return totals[i:]
+
+
 def _compute_streak(totals: list[tuple[str, int]]) -> int:
     """從最新一週往回數，連續減少 ≥ 5% 的週數.
 
@@ -115,9 +135,9 @@ def detect_signal(code: str) -> ChipSignal | None:
 
     需要 shareholders DB 已累積 ≥ 2 週 L2/L3 資料；否則回 None.
     """
-    totals = _weekly_totals(code)
+    totals = _contiguous_tail(_weekly_totals(code))
     if len(totals) < 2:
-        return None  # 資料不足
+        return None  # 資料不足（或上一週缺資料）
 
     latest_date, latest_total = totals[-1]
     prev_date, prev_total = totals[-2]
@@ -251,7 +271,8 @@ def verify_hypothesis(
         for i in range(1, len(totals)):
             prev_d, prev_t = totals[i - 1]
             cur_d, cur_t = totals[i]
-            if prev_t <= 0:
+            if prev_t <= 0 or (pd.Timestamp(cur_d) - pd.Timestamp(prev_d)
+                               ).days > MAX_WEEK_GAP_DAYS:
                 continue
             wpct = (cur_t / prev_t - 1) * 100
             if wpct > WEEKLY_DROP_THRESHOLD:

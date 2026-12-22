@@ -29,6 +29,14 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+# I 維（籌碼集中度）是否計入 Tiebreak。
+# 2026-12-22：集保週資料原本沒有排程寫入（停在 06-05、無 L2/L3），I 維從未有資料。
+# 補齊 09 月起歷史後驗證：09-17~12-18 過門檻候選 782 列中 109 列 Tiebreak 改變，
+# 但 Tiebreak 只在原始分數同分時才排序，110 個「日 x 方向」只有 1 個候選順序改變，
+# 模擬選出的 92 筆單完全相同 → 沒有證據，維持不計入（資料照常每週收集）。
+# 要重驗時改 True，用 backfill_signal_panel.py --chips --db 產生對照評分。
+I_ENABLED = False
+
 # === Regime-aware 權重 ===
 # 多頭環境：實證顯示「不追熱」型維度勝率高（F, D 強）
 # 空頭環境：理論上「爆量突破」「動能加速」反而是真實力道訊號（A, C 強）
@@ -348,7 +356,7 @@ def compute(df: pd.DataFrame, diag,
     # I：籌碼集中度（第 9 維）— 小散戶 L2+L3 週人數變化
     # 每天用最新可得 DB 資料（TDCC 每週五更新，週間沿用上週）
     i = 0
-    if stock_code:
+    if stock_code and I_ENABLED:
         try:
             from . import chip_concentration
             chip_sig = chip_concentration.detect_signal(stock_code)

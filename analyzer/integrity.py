@@ -21,6 +21,7 @@ SAMPLE_STOCKS = {"2330": "台積電（上市）", "6488": "環球晶（上櫃）
 US_KEY = {"^SOX": "費半", "^GSPC": "S&P 500"}
 ETF_MAIN = ("00980A", "00981A", "00982A", "00991A", "00992A")
 ETF_MAX_LAG = 2          # ETF 持股（MoneyDJ）允許落後前一交易日幾個交易日
+SHAREHOLDERS_MAX_AGE = 10  # 集保週資料（週五結算、週六公布）距今最多幾天
 
 
 @dataclass
@@ -158,6 +159,21 @@ def check_freshness(today: date | None = None) -> list[Check]:
             + (f"，過期：{'；'.join(bad)}" if bad else "")))
     except Exception as e:
         out.append(Check("主動式 ETF 持股", False, f"檢查失敗：{e}"))
+
+    # 集保股權分散表（Tiebreak I 維要連續兩週；screener 每週抓一次）
+    try:
+        from . import shareholders
+        weeks = shareholders.weeks_with_data(shareholders.MIN_CODES_PER_WEEK)
+        last = max(weeks) if weeks else None
+        age = (today - date.fromisoformat(last)).days if last else None
+        ok = age is not None and age <= SHAREHOLDERS_MAX_AGE
+        out.append(Check(
+            "集保股權分散（週）", ok,
+            (f"最新 {last}（{weeks[last]} 檔），距今 {age} 天"
+             if last else "無整週資料")
+            + ("" if ok else f"，超過 {SHAREHOLDERS_MAX_AGE} 天")))
+    except Exception as e:
+        out.append(Check("集保股權分散（週）", False, f"檢查失敗：{e}"))
 
     # 融資歷史（5/20 日趨勢維度要 20 個交易日；GH 每次執行由 screener 補齊）
     try:

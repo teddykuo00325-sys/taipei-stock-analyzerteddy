@@ -1,7 +1,12 @@
 """集保股權分散表 — TDCC openData.
 
-URL: https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5
+URL: https://opendata.tdcc.com.tw/getOD.ashx?id=1-5
 - 每週公布（週五 TDCC 結算資料）
+- 只給最新一週；過去一年的週資料要用 qryStock 網頁逐檔逐週查（fetch_hist）
+
+2026-12-22：原本只有 for_code()（Streamlit 查單檔時）會寫 DB，沒有任何排程寫入
+→ 週資料停在 06-05，且舊資料都沒有 L2/L3 人數，Tiebreak I 維從未有資料。
+改由 screener 每次評分前呼叫 record_week()（一週抓一次、存全部 4 碼代號）。
 - CSV 欄位：資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%
 
 持股分級 1~15（17 表示合計、16 為差異）：
@@ -31,18 +36,23 @@ URL: https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5
 from __future__ import annotations
 
 import io
+import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from threading import Lock
-from time import time
+import time
 
 import pandas as pd
 
 from . import http
 
-URL = "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"
+# smart.tdcc.com.tw 同一份檔案要 90~100 秒，opendata.tdcc.com.tw 不到 1 秒
+URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
+HIST_URL = "https://www.tdcc.com.tw/portal/zh/smWeb/qryStock"
+MIN_CODES_PER_WEEK = 1000      # 一週有這麼多檔才算「整週已存」
+KEEP_DAYS = 400                # DB 只留約一年（集保歷史查詢也只保存一年）
 DB_PATH = Path(__file__).parent.parent / "data" / "shareholders.db"
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 _lock = Lock()
@@ -86,7 +96,7 @@ def _conn() -> sqlite3.Connection:
 
 
 def _fetch_raw() -> pd.DataFrame:
-    r = http.get(URL, timeout=30)
+    r = http.get(URL, timeout=60)
     r.raise_for_status()
     txt = r.content.decode("utf-8-sig", errors="replace")
     df = pd.read_csv(io.StringIO(txt))
@@ -133,7 +143,7 @@ def _summarize(df_one_code: pd.DataFrame) -> dict:
 
 def snapshot(max_age_sec: int = 86400) -> pd.DataFrame:
     """回傳原始 TDCC CSV (以 code, lvl 展開)."""
-    now = time()
+    now = time.time()
     if _cache["df"] is not None and now - _cache["t"] < max_age_sec:
         return _cache["df"]
     try:
@@ -265,3 +275,161 @@ def weekly_change(code: str) -> dict | None:
         "delta_retail_pct": round(delta_retail, 3),
         "interpretation": interp,
     }
+
+
+# ------------------------------------------------------------
+# 每週收集（全部 4 碼代號）+ 歷史回補
+# ------------------------------------------------------------
+def _is_stock(code: str) -> bool:
+    """4 碼數字代號 —— 與 screener 的選股範圍相同（含 0050 這類 4 碼 ETF）."""
+    return len(code) == 4 and code.isdigit()
+
+
+def _iso(ymd: str) -> str:
+    ymd = str(ymd)
+    return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}" if len(ymd) == 8 else ymd
+
+
+def _upsert(rows: list[tuple]) -> None:
+    """rows: (code, date, retail, mid, big, kilo, total, l2, l3)."""
+    if not rows:
+        return
+    with _lock, _conn() as c:
+        c.executemany(
+            "INSERT OR REPLACE INTO holders "
+            "(code, date, retail_pct, mid_pct, big_pct, kilo_pct, "
+            " total_holders, l2_count, l3_count) VALUES (?,?,?,?,?,?,?,?,?)",
+            rows)
+
+
+def _row(code: str, d: str, sm: dict) -> tuple:
+    return (code, d, sm["retail_pct"], sm["mid_pct"], sm["big_pct"],
+            sm["kilo_pct"], sm["total_holders"], sm["l2_count"],
+            sm["l3_count"])
+
+
+def weeks_with_data(min_codes: int = 1) -> dict[str, int]:
+    """{週資料日: 有 L2/L3 的檔數}."""
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT date, COUNT(*) FROM holders WHERE l2_count IS NOT NULL "
+            "GROUP BY date HAVING COUNT(*) >= ?", (min_codes,)).fetchall()
+    return dict(rows)
+
+
+def latest_week() -> str | None:
+    """最新一個「整週已存」的週資料日."""
+    w = weeks_with_data(MIN_CODES_PER_WEEK)
+    return max(w) if w else None
+
+
+def record_week(today: date | None = None, log=print) -> dict:
+    """抓 opendata 最新一週、存全部 4 碼代號；本週已存就不抓.
+
+    週資料日是每週最後一個營業日（通常週五、週六公布）。最新整週距今 < 7 天
+    代表下一週還沒結算 → 跳過。週五 08:30 會再下載一次，仍是同一週就不寫入。
+    """
+    today = today or date.today()
+    last = latest_week()
+    if last and (today - date.fromisoformat(last)).days < 7:
+        return {"date": last, "codes": 0, "skipped": True}
+    df = _fetch_raw()
+    df = df[df["code"].map(_is_stock) & df["lvl"].between(1, 15)]
+    if df.empty:
+        raise RuntimeError("集保股權分散表無資料")
+    d = _iso(df["date"].iloc[0])
+    if d == last:                 # 新的一週還沒公布；不重寫，免得 DB 白白變動被 commit
+        log(f"shareholders 週資料仍是 {d}（下一週尚未公布）")
+        return {"date": d, "codes": 0, "skipped": True}
+    rows = [_row(code, d, _summarize(g)) for code, g in df.groupby("code")]
+    _upsert(rows)
+    cutoff = (today - timedelta(days=KEEP_DAYS)).isoformat()
+    with _lock, _conn() as c:
+        c.execute("DELETE FROM holders WHERE date < ?", (cutoff,))
+    log(f"shareholders 週資料 {d}：{len(rows)} 檔")
+    return {"date": d, "codes": len(rows), "skipped": False}
+
+
+class _Hist:
+    """集保 qryStock 歷史查詢（逐檔逐週；每次回應帶下一次要用的 token）."""
+    _TOK = re.compile(r'name="SYNCHRONIZER_TOKEN" value="([^"]+)"')
+
+    def __init__(self):
+        import requests
+        self.s = requests.Session()
+        self.s.headers["User-Agent"] = http.DEFAULT_HEADERS["User-Agent"]
+        self.tok = None
+        self.weeks: list[str] = []
+
+    def _refresh(self) -> None:
+        h = self.s.get(HIST_URL, timeout=30).text
+        self.tok = self._TOK.search(h).group(1)
+        self.weeks = sorted(_iso(w) for w in set(
+            re.findall(r'<option value="(\d{8})"', h)))
+
+    def query(self, code: str, d: str) -> dict | None:
+        """回傳 _summarize 結果；查無資料回 None."""
+        if not self.tok:
+            self._refresh()
+        r = self.s.post(HIST_URL, timeout=30, headers={"Referer": HIST_URL},
+                        data={"SYNCHRONIZER_TOKEN": self.tok,
+                              "SYNCHRONIZER_URI": "/portal/zh/smWeb/qryStock",
+                              "method": "submit",
+                              "firDate": d.replace("-", ""),
+                              "scaDate": d.replace("-", ""),
+                              "sqlMethod": "StockNo", "stockNo": code,
+                              "stockName": ""})
+        m = self._TOK.search(r.text)
+        self.tok = m.group(1) if m else None
+        rows = []
+        for tr in re.findall(r"<tr>\s*((?:<td[^>]*>.*?</td>\s*)+)</tr>",
+                             r.text, re.S):
+            cells = [re.sub(r"<[^>]+>|\s|,", "", x)
+                     for x in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+            if len(cells) == 5 and cells[0].isdigit():
+                rows.append({"lvl": int(cells[0]), "n": int(cells[2] or 0),
+                             "pct": float(cells[4] or 0)})
+        df = pd.DataFrame(rows)
+        if df.empty or not df["lvl"].between(1, 15).any():
+            return None
+        return _summarize(df)
+
+
+def fill_hist(pairs, pause: float = 0.3, log=print) -> dict:
+    """回補 (code, 週資料日) —— 已有 L2/L3 的跳過；非週資料日的會被略過.
+
+    pairs: 可迭代的 (code, 'YYYY-MM-DD')。集保歷史只保存一年。
+    """
+    with _lock, _conn() as c:
+        have = set(c.execute("SELECT code, date FROM holders "
+                             "WHERE l2_count IS NOT NULL").fetchall())
+    h = _Hist()
+    h._refresh()
+    valid = set(h.weeks)
+    todo = sorted({(c, d) for c, d in pairs
+                   if (c, d) not in have and d in valid}, key=lambda x: x[1])
+    got, miss, fail, buf = 0, 0, 0, []
+    for i, (code, d) in enumerate(todo, 1):
+        for attempt in range(3):
+            try:
+                sm = h.query(code, d)
+                break
+            except Exception:
+                h.tok = None
+                time.sleep(2 * (attempt + 1))
+        else:
+            fail += 1
+            continue
+        if sm is None:
+            miss += 1
+        else:
+            buf.append(_row(code, d, sm))
+            got += 1
+        if len(buf) >= 200:
+            _upsert(buf)
+            buf = []
+        if i % 500 == 0:
+            log(f"shareholders 回補 {i}/{len(todo)}")
+        time.sleep(pause)
+    _upsert(buf)
+    return {"need": len(todo), "fetched": got, "no_data": miss, "failed": fail}

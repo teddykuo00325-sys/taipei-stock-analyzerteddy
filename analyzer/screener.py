@@ -446,6 +446,12 @@ def screen(
             margin_history.fill_from_twse(log=_sc_bc)
     except Exception as e:
         _sc_bc(f"margin_history.fill ERR: {str(e)[:60]}")
+    # 集保股權分散表（Tiebreak I 維）：一週抓一次、存全部 4 碼代號
+    try:
+        from . import shareholders
+        shareholders.record_week(log=_sc_bc)
+    except Exception as e:
+        _sc_bc(f"shareholders.record_week ERR: {str(e)[:60]}")
     _sc_bc("snapshots done")
 
     codes = snap["Code"].tolist()
