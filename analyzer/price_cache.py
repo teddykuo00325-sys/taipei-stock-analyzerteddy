@@ -220,6 +220,81 @@ def _fetch_single_since(code: str, start: str) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------
+# ETF 缺交易日 → 證交所補
+# ---------------------------------------------------------------
+GAP_LOOKBACK = 10              # 檢查最近幾個交易日
+_cal: dict = {}
+
+
+def _trading_days(today: date) -> list[date]:
+    if today not in _cal:
+        from .integrity import trading_days
+        _cal.clear()
+        _cal[today] = trading_days(today)
+    return _cal[today]
+
+
+def fill_twse_gaps(codes: Iterable[str], lookback: int = GAP_LOOKBACK,
+                   log: Callable | None = print) -> int:
+    """Yahoo 漏掉的 ETF 日 K，用證交所 STOCK_DAY 補（只補今天以前的交易日）.
+
+    2026-12-22：Yahoo 的 0050 / 0052 / 0053 / 0056 / 00981A 整根缺 12-21，
+    到當晚都沒補上 → 08:30 報告的長期持股區塊顯示 12-18 的價格與季線，
+    選股範圍內 4 檔 ETF 的評分也用舊 K 線（個股 276 檔都正確）。
+    只處理 00 開頭的上市 ETF；上櫃 ETF 查不到就略過。
+    """
+    import requests
+    codes = sorted({_bare(c) for c in codes if _bare(c).startswith("00")})
+    if not codes:
+        return 0
+    try:
+        days = _trading_days(date.today())[-lookback:]
+    except Exception:
+        return 0
+    if not days:
+        return 0
+    total = 0
+    for code in codes:
+        try:
+            df = _load(code, start=days[0].isoformat())
+            if df.empty:
+                continue                  # 快取沒有這檔（或太久沒更新）
+            have = set(df.index.date)
+            miss = [d for d in days if d not in have]
+            if not miss:
+                continue
+            rows = []
+            for y, m in sorted({(d.year, d.month) for d in miss}):
+                j = requests.get(
+                    "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY",
+                    params={"date": f"{y}{m:02d}01", "stockNo": code,
+                            "response": "json"},
+                    headers={"User-Agent": "Mozilla/5.0"}, timeout=15).json()
+                for r in j.get("data") or []:
+                    ry, rm, rd = (int(x) for x in r[0].split("/"))
+                    d = date(ry + 1911, rm, rd)
+                    if d not in miss:
+                        continue
+                    num = [float(str(v).replace(",", "")) for v in
+                           (r[3], r[4], r[5], r[6], r[1])]
+                    rows.append((pd.Timestamp(d), *num))
+            if rows:
+                add = pd.DataFrame(
+                    [r[1:] for r in rows], index=[r[0] for r in rows],
+                    columns=["open", "high", "low", "close", "volume"])
+                n = _store(code, add)
+                total += n
+                if log:
+                    log(f"[price_cache] {code} Yahoo 缺 "
+                        f"{'、'.join(f'{d:%m-%d}' for d in add.index)}，"
+                        f"已用證交所補 {n} 根")
+        except Exception as e:
+            if log:
+                log(f"[price_cache] {code} 證交所補值失敗：{e}")
+    return total
+
+
+# ---------------------------------------------------------------
 # 主 API
 # ---------------------------------------------------------------
 def get(code: str, period: str = "1y",
@@ -245,6 +320,8 @@ def get(code: str, period: str = "1y",
             new_df = _fetch_single_since(bare, start)
             if not new_df.empty:
                 _store(bare, new_df)
+    if bare.startswith("00"):
+        fill_twse_gaps([bare])
 
     # 依 period 決定回溯天數
     days = PERIOD_DAYS.get(period, 365)
@@ -412,6 +489,11 @@ def bulk_prepare(codes: Iterable[str],
                     n = _try_store(code, df, own_latest=latest_map[code])
                     if n > 0:
                         result["updated"] += 1
+
+    try:
+        result["gap_filled"] = fill_twse_gaps(codes)
+    except Exception:
+        pass
 
     if progress_cb:
         progress_cb(1.0, f"快取準備完成：首次 {result['warmed']} 檔 / "

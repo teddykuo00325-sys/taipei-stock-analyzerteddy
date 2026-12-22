@@ -211,6 +211,9 @@ def lock_today(plan_result: dict, hold_days: int) -> list[str]:
             if dup:
                 continue
             px, src = realbacktest._live_entry_price(it.code, it.ref_price)
+            if px is None:               # 09:08 後仍無今日成交／開盤價
+                msgs.append(f"small {it.code} 無今日價格略過")
+                continue
             shares = it.shares
             while shares > 0 and shares * px + fee(shares * px) > cash:
                 shares -= 1

@@ -17,7 +17,8 @@ from datetime import date, datetime, timedelta, timezone
 TPE = timezone(timedelta(hours=8))
 
 # 抽查的個股：上市一檔、上櫃一檔（09-22 上櫃報價全壞過，必須各驗一檔）
-SAMPLE_STOCKS = {"2330": "台積電（上市）", "6488": "環球晶（上櫃）"}
+SAMPLE_STOCKS = {"2330": "台積電（上市）", "6488": "環球晶（上櫃）",
+                 "0050": "元大台灣50（ETF，Yahoo 常漏 K 線）"}
 US_KEY = {"^SOX": "費半", "^GSPC": "S&P 500"}
 ETF_MAIN = ("00980A", "00981A", "00982A", "00991A", "00992A")
 ETF_MAX_LAG = 2          # ETF 持股（MoneyDJ）允許落後前一交易日幾個交易日

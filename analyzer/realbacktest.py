@@ -183,6 +183,33 @@ def _conn() -> sqlite3.Connection:
     return c
 
 
+def _prev_trading_day() -> date | None:
+    try:
+        days = price_cache._trading_days(date.today())
+        return days[-1] if days else None
+    except Exception:
+        return None
+
+
+def _prev_close(code: str, quote=None) -> tuple[float | None, str | None]:
+    """前一交易日官方收盤與日期（MIS 的「昨收」，退回快取中該日 K 線）."""
+    prev = _prev_trading_day()
+    prev_s = prev.isoformat() if prev else None
+    try:
+        q = quote if quote is not None else live.quotes([code]).get(code)
+        if q and q.yesterday and q.yesterday > 0:
+            return float(q.yesterday), prev_s
+    except Exception:
+        pass
+    try:
+        df = price_cache._load(code)
+        if not df.empty and prev and df.index[-1].date() == prev:
+            return float(df["close"].iloc[-1]), prev_s
+    except Exception:
+        pass
+    return None, None
+
+
 def _current_price(code: str) -> tuple[float | None, str]:
     """取得即時當前價（用於 P&L 計算）.
 
@@ -196,8 +223,15 @@ def _current_price(code: str) -> tuple[float | None, str]:
     進場後的損益。live 的 bug 已修，但這裡的日期檢查是獨立的第二道防線：
     寧可回 None（呼叫端 skip），也不要用過期價格。
 
-    回傳 (price, source)，source ∈ {'live', 'cache'} or (None, 'none').
+    ★ 2026-12-22：09:08 前（盤前試撮期）改用前一交易日官方收盤 ——
+    原本 08:30 報告的「進行中實盤回測」P&L 用試撮價算，與同一份報告
+    持股段的昨收對不上（12-22 華泰 -0.78% vs -1.7%）。
+
+    回傳 (price, source)，source ∈ {'live', 'cache', 'prev_close'} or (None, 'none').
     """
+    if not live_price_trustworthy():
+        p, _ = _prev_close(code)
+        return (p, "prev_close") if p else (None, "none")
     try:
         qs = live.quotes([code])
         q = qs.get(code)
@@ -297,7 +331,7 @@ class Session:
     note: str | None
 
 
-def _live_entry_price(code: str, fallback: float) -> tuple[float, str]:
+def _live_entry_price(code: str, fallback: float) -> tuple[float | None, str]:
     """取得最真實的進場參考價.
 
     優先順序：
@@ -307,15 +341,23 @@ def _live_entry_price(code: str, fallback: float) -> tuple[float, str]:
 
     ★ 2026-09-17：09:08 之前（盤前試撮期）不採信 MIS 即時價，
       避免把漲跌停試撮參考價記成進場價。
+    ★ 2026-12-22：09:08 之後 MIS 沒有成交價（漲跌停鎖死常見）時，原本會一路
+      退回「前一交易日收盤」—— 一個當天不可能成交的價格（5202 / 4916 / 2885
+      三筆，與實際差約 10%）。改為：成交價 → 今日開盤 → 今日 K 線 → 回 None，
+      呼叫端不鎖這檔。fallback 只在 09:08 前（等待逾時）才會用到。
 
-    回傳 (price, source)，source ∈ {'live', 'eod', 'fallback'}.
+    回傳 (price, source)，source ∈ {'live', 'open', 'eod', 'fallback'}，
+    或 (None, 'none')（09:08 後仍拿不到今日價格）.
     """
-    if live_price_trustworthy():
+    trusted = live_price_trustworthy()
+    if trusted:
         try:
             quotes = live.quotes([code])
             q = quotes.get(code)
             if q and q.current and q.current > 0:
                 return float(q.current), "live"
+            if q and q.open and q.open > 0 and q.date == date.today().isoformat():
+                return float(q.open), "open"
         except Exception:
             pass
     try:
@@ -326,6 +368,8 @@ def _live_entry_price(code: str, fallback: float) -> tuple[float, str]:
                 return float(df["close"].iloc[-1]), "eod"
     except Exception:
         pass
+    if trusted:
+        return None, "none"
     return float(fallback), "fallback"
 
 
@@ -357,11 +401,15 @@ def lock_session(side: Literal["long", "short"],
     # 否則剩下的部位會被系統性低估。
     resolved: list[tuple[str, dict, float]] = []
     banned: list[str] = []
+    no_price: list[str] = []
     for p in picks:
         code = str(p["代號"])
         ref_price = float(p["收盤"])
         if use_live_entry:
             entry_price, _src = _live_entry_price(code, ref_price)
+            if entry_price is None:          # 09:08 後仍無今日成交／開盤價
+                no_price.append(code)
+                continue
         else:
             entry_price = ref_price
         if side == "short":
@@ -373,9 +421,12 @@ def lock_session(side: Literal["long", "short"],
 
     if banned:
         print(f"[禁空令] 擋下 {len(banned)} 檔：" + "；".join(banned))
+    if no_price:
+        print(f"[進場價] 無今日成交／開盤價，不鎖：{'、'.join(no_price)}")
     if not resolved:
         raise ValueError(
-            f"禁空令：{len(picks)} 檔進場價皆低於平盤，今日無可建立之空單部位")
+            f"今日無可建立之部位（禁空令擋下 {len(banned)} 檔、"
+            f"無今日價格 {len(no_price)} 檔）")
 
     if per_stock:
         resolved = resolved[:max(1, int(capital // per_stock + 1e-9))]
@@ -385,6 +436,9 @@ def lock_session(side: Literal["long", "short"],
     if banned:
         note = ((note or "") +
                 f" (禁空令擋下 {len(banned)} 檔)").strip()
+    if no_price:
+        note = ((note or "") +
+                f" (無今日價格不鎖 {'、'.join(no_price)})").strip()
 
     with _lock, _conn() as c:
         # 同一天同方向只允許一個 open session（防止重複鎖定）
@@ -744,7 +798,7 @@ def reanchor_entry_prices(session_id: int) -> dict:
     with _lock, _conn() as c:
         for h in holdings:
             new_price, src = _live_entry_price(h.code, h.entry_price)
-            if src == "fallback":
+            if new_price is None or src == "fallback":
                 # 沒有更新的資料源，跳過
                 changes[h.code] = (h.entry_price, h.entry_price, src)
                 continue
@@ -807,16 +861,25 @@ def close_session(session_id: int) -> tuple[int, float]:
     today = date.today().isoformat()
     holdings = list_holdings(session_id)
     open_codes = [h.code for h in holdings if h.exit_price is None]
-    # 批次抓 live
+    # ★ 2026-12-22：到期結算在 08:30（09:08 前）執行時，MIS current 是盤前
+    # 試撮價（8422 11-24 記成 21.65，前日收 21.00、當日 22.25~22.95 都不是）。
+    # 09:08 前改用前一交易日（= 持有上限當天）的官方收盤，出場日記成該日。
+    pre_open = not live_price_trustworthy()
+    exit_day: dict = {}
     live_map: dict = {}
     if open_codes:
         try:
             qs = live.quotes(open_codes)
-            for code, q in qs.items():
-                if q and q.current and q.current > 0:
-                    live_map[code] = float(q.current)
         except Exception:
-            pass
+            qs = {}
+        for code in open_codes:
+            q = qs.get(code)
+            if pre_open:
+                px, d = _prev_close(code, quote=q)
+                if px:
+                    live_map[code], exit_day[code] = px, d or today
+            elif q and q.current and q.current > 0:
+                live_map[code] = float(q.current)
 
     total_pnl = 0.0
     closed = 0
@@ -826,7 +889,7 @@ def close_session(session_id: int) -> tuple[int, float]:
             if h.exit_price is not None:
                 continue
             cur = live_map.get(h.code)
-            if cur is None:
+            if cur is None and not pre_open:
                 # fallback: price_cache 最新收盤 —— ★ 必須是今日
                 # 2026-09-22：原本沒有日期檢查，會把數日前的收盤寫成
                 # exit_price。改為「拿不到今日價就 skip，保持 open」
@@ -845,7 +908,7 @@ def close_session(session_id: int) -> tuple[int, float]:
             c.execute(
                 "UPDATE realbt_holding SET exit_date=?, exit_price=? "
                 "WHERE session_id=? AND code=?",
-                (today, cur, session_id, h.code),
+                (exit_day.get(h.code, today), cur, session_id, h.code),
             )
             pnl = h.pnl(sess.side, ref_price=cur)
             if pnl is not None:
