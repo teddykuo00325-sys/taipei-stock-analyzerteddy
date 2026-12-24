@@ -2702,7 +2702,7 @@ elif mode == "📋 實盤回測":
             # 持股明細
             disp = df.copy()
             # 給「資料來源」一個易懂標示
-            src_label = {"live": "🔴 即時", "cache": "💤 昨收",
+            src_label = {"live": "🔴 即時", "cache": "💤 昨收", "prev_close": "📅 昨收",
                          "exit": "✅ 已結算", "no_data": "⚠️ 無資料"}
             if "source" in disp.columns:
                 disp["source"] = disp["source"].map(

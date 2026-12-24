@@ -103,10 +103,15 @@ def account() -> dict:
 
 
 def _last_bar(code: str) -> tuple[pd.DataFrame | None, float | None]:
+    """前一交易日收盤與指標；K 線不是前一交易日（過期）就回 (None, None).
+
+    2026-12-24：原本直接 _load()，GH 上不在選股範圍的持股會讀到 06-18 的快照
+    （3227 報昨收 225.00，實際 209.50）。改用 price_cache.settled()。
+    """
     try:
         from . import indicators
-        df = price_cache._load(code)
-        if df is None or df.empty:
+        df, fresh = price_cache.settled(code)
+        if df is None or not fresh:
             return None, None
         df = indicators.add_all(df)
         return df, float(df["close"].iloc[-1])
@@ -240,9 +245,17 @@ def check_exits(force_update: bool = False) -> list[tuple]:
     op = positions(open_only=True)
     out = []
     today = date.today().isoformat()
+    # 09:08 前（08:30 報告）：用前一交易日定稿收盤判斷，K 線過期就不判斷。
+    # 2026-12-24 前這裡直接 _load()，GH 上不在選股範圍的持股只讀到 06-18 快照
+    # → 被「建倉日之後沒有 K 線」擋掉，08:30 的出場檢查等於沒做。
+    pre_open = not realbacktest.live_price_trustworthy()
     for r in op.itertuples():
         try:
-            if force_update:
+            if pre_open:
+                df, fresh = price_cache.settled(r.code)
+                if df is None or not fresh:
+                    continue
+            elif force_update:
                 try:
                     df = price_cache.get(r.code, period="6mo")
                 except Exception:
@@ -270,7 +283,7 @@ def check_exits(force_update: bool = False) -> list[tuple]:
                 c.execute(
                     "UPDATE small_position SET exit_date=?, exit_price=?, "
                     "exit_reason=?, cost=?, pnl_net=? WHERE id=?",
-                    (today, xp, why, cost, pnl, r.id))
+                    (last_d, xp, why, cost, pnl, r.id))   # 出場日 = 用來判斷的那根 K 線
             out.append((r.code, r.name, why, xp,
                         (xp / r.entry_price - 1) * 100))
         except Exception:
@@ -317,7 +330,8 @@ def section_public(plan_result: dict, regime_zh: str = "") -> str:
         for r in op.itertuples():
             df, last = _last_bar(r.code)
             if last is None:
-                lines.append(f" ・{r.code} {r.name} {r.shares:,} 股，成本 {r.entry_price:,.2f}")
+                lines.append(f" ・{r.code} {r.name} {r.shares:,} 股，成本 {r.entry_price:,.2f}"
+                             f"（K 線未更新，暫不顯示出場線）")
                 continue
             lv = backtest_filter.exit_levels(df, "long", r.entry_price)
             if not lv:

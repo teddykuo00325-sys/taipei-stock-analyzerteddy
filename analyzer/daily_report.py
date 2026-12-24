@@ -601,7 +601,7 @@ def _section_small_account() -> str:
     """小資＆零股波段操作建議（公開）. 先結算出場，再算今日買進計畫."""
     from . import small_account
     try:
-        exits = small_account.check_exits(force_update=False)
+        exits = small_account.check_exits(force_update=True)
         for e in exits:
             print(f"[small] 出場 {e[0]} {e[2]}", flush=True)
     except Exception as e:
@@ -956,7 +956,11 @@ def _holdings_exit_lines(sessions) -> str:
         head = (f"   <b>{h.code} {html.escape(name)}</b>（{side_zh}）"
                 f"{h.entry_date[5:]} 進 {h.entry_price:,.2f}")
         try:
-            dff = indicators.add_all(price_cache_load(h.code))
+            raw, fresh = price_cache_settled(h.code)
+            if raw is not None and not fresh:
+                out.append(head + "　<i>（K 線未更新，暫不顯示出場線）</i>")
+                continue
+            dff = indicators.add_all(raw)
             lv = backtest_filter.exit_levels(dff, sess.side, h.entry_price)
         except Exception:
             lv, dff = None, None
@@ -982,9 +986,14 @@ def _holdings_exit_lines(sessions) -> str:
     return "\n".join(out)
 
 
-def price_cache_load(code: str):
+def price_cache_settled(code: str):
+    """持股用：先更新再讀、不含今天，回 (df, 是否為前一交易日).
+
+    2026-12-24：原本 price_cache._load() 不更新 → GH 上不在選股範圍的持股
+    顯示 06-18 快照（2329 報 55.60、假的「已突破出場線」）。
+    """
     from . import price_cache
-    return price_cache._load(code)
+    return price_cache.settled(code)
 
 
 # ETF 持股資料最多可落後幾天，超過就不顯示（視為已停更）

@@ -329,6 +329,39 @@ def get(code: str, period: str = "1y",
     return _load(bare, start=want_start)
 
 
+def settled(code: str, period: str = "6mo") -> tuple[pd.DataFrame | None, bool]:
+    """已收盤定稿的日 K（不含今天），先增量更新。回傳 (df, 是否為前一交易日).
+
+    2026-12-24：08:30 報告的持股段落直接讀 _load()，GH 的快取從 ohlcv.db.gz
+    （截至 06-18）起跑，只有當日選股範圍內的代號會被更新 → 不在範圍內的持股
+    顯示 06-18 的收盤與 MA10（3227 報 225.00，實際 209.50；2329 報 55.60，
+    實際 28.75，還跳出假的「已突破出場線」）。持股只有幾檔，一律先更新再讀，
+    並回報最後一根是否為前一交易日，讓呼叫端拒絕顯示過期的數字。
+    """
+    bare = _bare(code)
+    try:
+        df = get(bare, period=period)
+    except Exception:
+        try:
+            df = _load(bare)
+        except Exception:
+            return None, False
+    if df is None or df.empty:
+        return None, False
+    today = date.today()
+    df = df[df.index.date < today]
+    if df.empty:
+        return None, False
+    try:
+        days = _trading_days(today)
+        want = days[-1] if days else None
+    except Exception:
+        want = None
+    last = df.index[-1].date()
+    fresh = (last >= want) if want else (today - last).days <= 4
+    return df, fresh
+
+
 def _extract_ticker_df(data: pd.DataFrame, ticker: str) -> pd.DataFrame:
     """從 yf.download(list, group_by='ticker') 回傳的 MultiIndex df 取出單檔資料.
 

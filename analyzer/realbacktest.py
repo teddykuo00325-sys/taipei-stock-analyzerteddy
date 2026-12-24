@@ -129,7 +129,10 @@ def flat_price(code: str, fallback: float | None = None) -> float | None:
         if df is not None and not df.empty:
             today = now_tpe().date()
             before = df[df.index.date < today]
-            if not before.empty:
+            prev = _prev_trading_day()
+            # 必須是前一交易日的 K 線（2026-12-24：GH 快取可能停在 06-18）
+            if not before.empty and (prev is None
+                                     or before.index[-1].date() == prev):
                 return float(before["close"].iloc[-1])
     except Exception:
         pass
@@ -295,6 +298,12 @@ class Holding:
                 return None
             sub = df[df.index <= pd.Timestamp(cutoff)]
             if sub.empty:
+                return None
+            # 快取過期（最後一根早於 cutoff 與前一交易日）→ 不回舊價
+            last = df.index[-1].date()
+            prev = _prev_trading_day()
+            floor = min(cutoff, prev) if prev else cutoff
+            if last < floor:
                 return None
             return float(sub["close"].iloc[-1])
         except Exception:
@@ -940,16 +949,24 @@ def session_summary(session_id: int) -> dict:
         return {}
 
     # 批次抓 live MIS（10 檔以內一次 API 解決，比 holding-by-holding 快數倍）
+    # ★ 2026-12-24：09:08 前 MIS 的 current 是盤前試撮價（12-23、12-24 公開報告的
+    # P&L 都用了它，3227 記 210.0 / 208.0，官方收盤 209.5 / 206.0）。
+    # 12-22 只修了 _current_price()，這裡是另一條路徑 → 09:08 前改用昨收。
     open_codes = [h.code for h in holdings if h.exit_price is None]
+    trusted = live_price_trustworthy()
     live_map: dict = {}
     if open_codes:
         try:
             qs = live.quotes(open_codes)
             for code, q in qs.items():
-                if q and q.current and q.current > 0:
-                    live_map[code] = float(q.current)
+                if not q:
+                    continue
+                px = q.current if trusted else q.yesterday
+                if px and px > 0:
+                    live_map[code] = float(px)
         except Exception:
             pass
+    prev_day = _prev_trading_day()
 
     # 持有期到期判斷：歷史回測 / 普通回測共用
     target_exit_passed = False
@@ -970,11 +987,19 @@ def session_summary(session_id: int) -> dict:
             if p is not None:
                 return p, "expired"
         if h.code in live_map:
-            return live_map[h.code], "live"
+            return live_map[h.code], ("live" if trusted else "prev_close")
+        # 快取退路必須是正確日期：09:08 後要今日、09:08 前要前一交易日
+        # （GH 快取從 06-18 快照起跑，沒有日期檢查會拿到半年前的收盤）
         try:
             df = price_cache._load(h.code)
             if not df.empty:
-                return float(df["close"].iloc[-1]), "cache"
+                want = date.today() if trusted else prev_day
+                if want and df.index[-1].date() == want:
+                    return float(df["close"].iloc[-1]), "cache"
+                if not trusted and want:
+                    sub = df[df.index.date <= want]
+                    if not sub.empty and sub.index[-1].date() == want:
+                        return float(sub["close"].iloc[-1]), "cache"
         except Exception:
             pass
         return None, "none"
