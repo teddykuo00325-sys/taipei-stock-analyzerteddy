@@ -62,6 +62,70 @@ def trading_days(today: date) -> list[date]:
     return days
 
 
+# ------------------------------------------------------------
+# 美股交易日：NYSE 休市日全部有固定規則（不像台股颱風假），用規則算即可，
+# 不另裝套件。2026-12-28 守門把 12-25 聖誕節當成應有資料的日子而誤報。
+# 臨時休市（國喪等）規則算不到，那天會誤報一次，屬可接受。
+# ------------------------------------------------------------
+def _easter(y: int) -> date:
+    a, b, c = y % 19, y // 100, y % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = (h + l - 7 * m + 114) % 31 + 1
+    return date(y, month, day)
+
+
+def _nth_weekday(y: int, month: int, weekday: int, n: int) -> date:
+    """第 n 個星期 weekday（0=週一）；n=-1 表示最後一個。"""
+    if n > 0:
+        d = date(y, month, 1)
+        d += timedelta(days=(weekday - d.weekday()) % 7)
+        return d + timedelta(weeks=n - 1)
+    d = date(y, month + 1, 1) - timedelta(days=1) if month < 12 else date(y, 12, 31)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _observed(d: date) -> date:
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def nyse_holidays(y: int) -> set[date]:
+    hs = {
+        _nth_weekday(y, 1, 0, 3),               # 金恩紀念日
+        _nth_weekday(y, 2, 0, 3),               # 總統日
+        _easter(y) - timedelta(days=2),         # 耶穌受難日
+        _nth_weekday(y, 5, 0, -1),              # 陣亡將士紀念日
+        _observed(date(y, 6, 19)),              # 六月節
+        _observed(date(y, 7, 4)),               # 獨立紀念日
+        _nth_weekday(y, 9, 0, 1),               # 勞動節
+        _nth_weekday(y, 11, 3, 4),              # 感恩節
+        _observed(date(y, 12, 25)),             # 聖誕節
+    }
+    # 元旦：遇週六不補（NYSE 不在前一年 12-31 休市），遇週日補週一
+    ny = date(y, 1, 1)
+    if ny.weekday() != 5:
+        hs.add(_observed(ny))
+    return hs
+
+
+def us_trading_day_before(today: date) -> date:
+    """台北 today 早上應看到的美國交易日：today 前一天往回找第一個 NYSE 開盤日。"""
+    d = today - timedelta(days=1)
+    while d.weekday() >= 5 or d in nyse_holidays(d.year):
+        d -= timedelta(days=1)
+    return d
+
+
 def _lag(days: list[date], expected: date, actual: date | None) -> int | None:
     """actual 比 expected 落後幾個交易日（0 = 最新；None = 無資料）."""
     if actual is None:
@@ -116,12 +180,10 @@ def check_freshness(today: date | None = None) -> list[Check]:
     except Exception as e:
         out.append(Check("個股 K 線", False, f"檢查失敗：{e}"))
 
-    # 美股：台北早上看到的應是「台北昨天」那個美國交易日（週一看週五）
+    # 美股：台北早上看到的應是「台北昨天」以前最近的美國交易日（週一看週五，跳過 NYSE 休市日）
     try:
         from . import us_market
-        us_exp = today - timedelta(days=1)
-        while us_exp.weekday() >= 5:
-            us_exp -= timedelta(days=1)
+        us_exp = us_trading_day_before(today)
         m = us_market.fetch_us_market()
         quotes = {q.symbol: q for q in m.get("indices", []) + m.get("giants", [])}
         for sym, label in US_KEY.items():
@@ -131,7 +193,7 @@ def check_freshness(today: date | None = None) -> list[Check]:
             out.append(Check(
                 f"美股 {label}", ok,
                 f"最新 {last or '無資料'}，應為 {us_exp}"
-                + ("" if ok else "（若為美國假日可忽略）")))
+                + ("" if ok else "（已排除 NYSE 例行休市日）")))
         giants = m.get("giants", [])
         stale = [q.symbol for q in giants if (_d(q.last_date) or date.min) < us_exp]
         out.append(Check(
