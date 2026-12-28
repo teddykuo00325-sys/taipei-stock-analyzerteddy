@@ -194,14 +194,36 @@ def _prev_trading_day() -> date | None:
         return None
 
 
+def _quote_last_close(q, prev: date | None) -> float | None:
+    """由 MIS 報價取「前一交易日收盤」，依報價日期判斷要用哪個欄位.
+
+    - 報價日期 = 今天（交易日盤前／盤中）→ yesterday 欄位就是前一交易日收盤
+    - 報價日期 = 前一交易日（休市日、或今天尚未有報價）→ 那天的成交價就是收盤；
+      這時 yesterday 是「再前一天」。2026-12-25 行憲紀念日休市，08:30 報告的 P&L
+      因此用了 12-23 收盤（3227 206.0、2329 27.46，應為 12-24 的 204.00 / 27.20）
+    - 其他日期 → 不採用
+    """
+    if not q:
+        return None
+    qd = getattr(q, "date", None)
+    if qd == date.today().isoformat():
+        y = q.yesterday
+        return float(y) if y and y > 0 else None
+    if prev and qd == prev.isoformat():
+        c = q.current
+        return float(c) if c and c > 0 else None
+    return None
+
+
 def _prev_close(code: str, quote=None) -> tuple[float | None, str | None]:
-    """前一交易日官方收盤與日期（MIS 的「昨收」，退回快取中該日 K 線）."""
+    """前一交易日官方收盤與日期（MIS 報價，退回快取中該日 K 線）."""
     prev = _prev_trading_day()
     prev_s = prev.isoformat() if prev else None
     try:
         q = quote if quote is not None else live.quotes([code]).get(code)
-        if q and q.yesterday and q.yesterday > 0:
-            return float(q.yesterday), prev_s
+        px = _quote_last_close(q, prev)
+        if px:
+            return px, prev_s
     except Exception:
         pass
     try:
@@ -954,6 +976,7 @@ def session_summary(session_id: int) -> dict:
     # 12-22 只修了 _current_price()，這裡是另一條路徑 → 09:08 前改用昨收。
     open_codes = [h.code for h in holdings if h.exit_price is None]
     trusted = live_price_trustworthy()
+    prev_day = _prev_trading_day()
     live_map: dict = {}
     if open_codes:
         try:
@@ -961,12 +984,12 @@ def session_summary(session_id: int) -> dict:
             for code, q in qs.items():
                 if not q:
                     continue
-                px = q.current if trusted else q.yesterday
+                px = (q.current if trusted
+                      else _quote_last_close(q, prev_day))   # 休市日也正確
                 if px and px > 0:
                     live_map[code] = float(px)
         except Exception:
             pass
-    prev_day = _prev_trading_day()
 
     # 持有期到期判斷：歷史回測 / 普通回測共用
     target_exit_passed = False
